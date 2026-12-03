@@ -111,7 +111,7 @@ class Index:
         """Index hub events (all sources) added since the last sync."""
         cursor = self._cursor("store")
         rows = store.query(
-            "select id, source, external_id, thread_id, thread_name, speaker, ts, text from events where id>? order by id limit 5000",
+            "select id, source, external_id, thread_id, thread_name, speaker, ts, text from events where id>? and dup_of is null order by id limit 5000",
             (cursor,),
         )
         if not rows:

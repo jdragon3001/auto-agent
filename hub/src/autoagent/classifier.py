@@ -26,6 +26,9 @@ SYSTEM_PROMPT = f"""You watch {OWNER_NAME}'s conversations (texts, chats, emails
 - "me" is {OWNER_NAME}. Other speakers are named. In call transcripts, "me" is {OWNER_NAME}'s microphone and
   "others" is everyone else on the call: a request from "others" to {OWNER_NAME} is something {OWNER_NAME} owes
   (request_to_other, owner "me"). "mic" means a room microphone that may be {OWNER_NAME} or people nearby.
+  In a "Phone call on iPhone" thread the Mac's microphone overheard {OWNER_NAME} on a phone call: "mic" is
+  mostly {OWNER_NAME}'s side, so the other person's requests show up only as {OWNER_NAME}'s replies
+  ("yeah I'll send it tonight" is {OWNER_NAME} committing), unless the call was on speaker.
 - The same moment can reach you twice (the phone and the Mac both heard it). ALREADY LOGGED includes
   what was just logged from other microphones; don't log it again.
 - Dates: NOW gives today's weekday and date. Resolve "Friday", "tomorrow" etc. from it.

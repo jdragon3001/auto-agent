@@ -9,6 +9,7 @@ import threading
 import time
 from pathlib import Path
 
+from autoagent import room
 from autoagent.models import Detection, Event
 
 DEFAULT_DB = Path.home() / ".autoagent" / "autoagent.db"
@@ -121,6 +122,8 @@ class Store:
         cols = {r[1] for r in self.conn.execute("pragma table_info(events)")}
         if "attempts" not in cols:
             self.conn.execute("alter table events add column attempts integer not null default 0")
+        if "dup_of" not in cols:  # set when another microphone already delivered the same words
+            self.conn.execute("alter table events add column dup_of integer")
         with self.conn:  # detections from before tasks existed become open tasks once
             self.conn.execute(
                 """insert or ignore into tasks (detection_id, thread_id, thread_name, title, owner, intent_type, watch,
@@ -146,40 +149,63 @@ class Store:
 
     # ---- events -------------------------------------------------------
     def add_events(self, events: list[Event]) -> int:
-        """Insert events, ignoring duplicates. Returns how many were new."""
+        """Insert events, ignoring duplicates. Returns how many were new.
+        Room-microphone events are checked against the other device's recent words (see room.py)."""
         now = time.time()
+        n = 0
         with self._lock, self.conn:
-            before = self.conn.total_changes
-            self.conn.executemany(
-                """insert or ignore into events
-                   (source, external_id, thread_id, thread_name, speaker, text, ts, meta, received_at)
-                   values (?,?,?,?,?,?,?,?,?)""",
-                [
+            for e in events:
+                cur = self.conn.execute(
+                    """insert or ignore into events
+                       (source, external_id, thread_id, thread_name, speaker, text, ts, meta, received_at)
+                       values (?,?,?,?,?,?,?,?,?)""",
                     (e.source, e.external_id, e.thread_id, e.thread_name, e.speaker, e.text, e.ts,
-                     json.dumps(e.meta), now)
-                    for e in events
-                ],
-            )
-            return self.conn.total_changes - before
+                     json.dumps(e.meta), now),
+                )
+                if cur.rowcount:
+                    n += 1
+                    if e.source in room.ROOM_SOURCES:
+                        self._dedupe_room(cur.lastrowid)
+            return n
+
+    def _dedupe_room(self, event_id: int) -> None:
+        e = self.conn.execute("select id, source, thread_id, text, ts, run_id from events where id=?",
+                              (event_id,)).fetchone()
+        others = self.conn.execute(
+            # an event inside a run still in flight counts as classified: it can't be withdrawn now
+            """select id, source, text,
+                      case when run_id is not null or exists (
+                          select 1 from runs r where r.thread_id=events.thread_id and r.latency_ms is null
+                            and r.error is null and r.started_at > ? and events.id between r.first_event_id and r.last_event_id)
+                      then 1 end as run_id
+               from events
+               where thread_id=? and id!=? and source!=? and dup_of is null and ts between ? and ?
+               order by ts""",
+            (time.time() - 600, e["thread_id"], e["id"], e["source"], e["ts"] - room.WINDOW_S, e["ts"] + room.WINDOW_S)).fetchall()
+        verdict, superseded, dup_of = room.decide(dict(e), [dict(o) for o in others])
+        if verdict == "drop":
+            self.conn.execute("update events set dup_of=? where id=?", (dup_of, e["id"]))
+        for oid in superseded:
+            self.conn.execute("update events set dup_of=? where id=? and run_id is null", (e["id"], oid))
 
     def pending_threads(self) -> list[sqlite3.Row]:
         with self._lock:
             return self.conn.execute(
                 """select thread_id, count(*) n, max(ts) last_ts, max(received_at) last_received
-                   from events where run_id is null group by thread_id"""
+                   from events where run_id is null and dup_of is null group by thread_id"""
             ).fetchall()
 
     def pending_events(self, thread_id: str, limit: int) -> list[sqlite3.Row]:
         with self._lock:
             return self.conn.execute(
-                "select * from events where thread_id=? and run_id is null order by ts, id limit ?",
+                "select * from events where thread_id=? and run_id is null and dup_of is null order by ts, id limit ?",
                 (thread_id, limit),
             ).fetchall()
 
     def context_events(self, thread_id: str, before_ts: float, since_ts: float, limit: int) -> list[sqlite3.Row]:
         with self._lock:
             rows = self.conn.execute(
-                """select * from events where thread_id=? and ts < ? and ts >= ?
+                """select * from events where thread_id=? and ts < ? and ts >= ? and dup_of is null
                    order by ts desc, id desc limit ?""",
                 (thread_id, before_ts, since_ts, limit),
             ).fetchall()

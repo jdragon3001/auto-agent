@@ -1,4 +1,5 @@
 import AVFoundation
+import CallKit
 import Foundation
 import Speech
 import UIKit
@@ -25,6 +26,10 @@ final class CaptureEngine: @unchecked Sendable {
     private var opChain: Task<Void, Never>?
     private var lastHeartbeat = Date.distantPast
     private var inBackground = false  // tracked from lifecycle notifications; never query UIKit off-main
+    /// Phone/FaceTime/WhatsApp calls (CallKit). The hub tells the Mac to record while one is active.
+    private let callObserver = CXCallObserver()
+    private let callDelegate = CallDelegate()
+    private var callStarted: Double?
     let uploader = EventUploader()
 
     var onSegment: (@Sendable (String, Double) -> Void)?
@@ -39,6 +44,8 @@ final class CaptureEngine: @unchecked Sendable {
         nc.addObserver(self, selector: #selector(handleBackground), name: UIApplication.didEnterBackgroundNotification, object: nil)
         uploader.onStatus = { [weak self] _, _, _ in self?.emitStatus() }
         uploader.onTick = { [weak self] in self?.heartbeat(force: false) }
+        callDelegate.onChange = { [weak self] in self?.updateCallState() }
+        callObserver.setDelegate(callDelegate, queue: nil)
         loadConfig()
     }
 
@@ -215,6 +222,7 @@ final class CaptureEngine: @unchecked Sendable {
               let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
         switch type {
         case .began:
+            updateCallState()
             if lock.withLock({ wantListening }) {
                 setState(.interrupted, error: "paused (call, dictation or other audio)")
                 // iOS may suspend us without ever sending `.ended`, so schedule the reminder now,
@@ -267,6 +275,25 @@ final class CaptureEngine: @unchecked Sendable {
         UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: ["aa.resume"])
     }
 
+    // MARK: calls
+
+    /// Report a call starting or ending to the hub right away. iOS is about to suspend us (the call
+    /// took the audio session), so ask for background time until the request has gone out.
+    private func updateCallState() {
+        let active = callObserver.calls.contains { !$0.hasEnded }
+        let changed = lock.withLock { () -> Bool in
+            guard active != (callStarted != nil) else { return false }
+            callStarted = active ? Date().timeIntervalSince1970 : nil
+            return true
+        }
+        guard changed else { return }
+        let task = BackgroundTask()
+        DispatchQueue.main.async {
+            task.begin()
+            self.heartbeat(force: true, completion: { task.end() })
+        }
+    }
+
     // MARK: status
 
     private func setState(_ s: State, error: String?) {
@@ -280,17 +307,17 @@ final class CaptureEngine: @unchecked Sendable {
     }
 
     /// Report status to the hub at most once a minute, or immediately on a state change.
-    func heartbeat(force: Bool) {
+    func heartbeat(force: Bool, completion: (@Sendable () -> Void)? = nil) {
         let due = lock.withLock { () -> Bool in
             guard force || Date().timeIntervalSince(lastHeartbeat) >= 60 else { return false }
             lastHeartbeat = Date()
             return true
         }
-        guard due else { return }
+        guard due else { completion?(); return }
         var st = status()
         st.removeValue(forKey: "hubURL")
         st["app_state"] = lock.withLock { inBackground } ? "background" : "foreground"
-        uploader.postStatus(st.mapValues { $0 is NSNull ? "" : $0 })
+        uploader.postStatus(st.mapValues { $0 is NSNull ? "" : $0 }, completion: completion)
     }
 
     func status() -> [String: Any] {
@@ -308,6 +335,8 @@ final class CaptureEngine: @unchecked Sendable {
                 "hasToken": !cfg.token.isEmpty,
                 "wantListening": wantListening,
                 "droppedAudio": transcriber?.droppedBuffers ?? 0,
+                "on_call": callStarted != nil,
+                "call_started": callStarted ?? 0,
             ]
         }
     }
@@ -318,5 +347,20 @@ final class CaptureEngine: @unchecked Sendable {
         let f = DateFormatter()
         f.dateFormat = "yyyy-MM-dd"
         return f.string(from: date)
+    }
+}
+
+private final class CallDelegate: NSObject, CXCallObserverDelegate, @unchecked Sendable {
+    var onChange: (() -> Void)?
+    func callObserver(_ callObserver: CXCallObserver, callChanged call: CXCall) { onChange?() }
+}
+
+/// One UIKit background task; `end` is idempotent and may be called from any thread.
+private final class BackgroundTask: @unchecked Sendable {
+    private var id = UIBackgroundTaskIdentifier.invalid
+    func begin() { id = UIApplication.shared.beginBackgroundTask(withName: "aa.call-state") { [weak self] in self?.endNow() } }
+    func end() { DispatchQueue.main.async { self.endNow() } }
+    private func endNow() {
+        if id != .invalid { UIApplication.shared.endBackgroundTask(id); id = .invalid }
     }
 }

@@ -134,7 +134,8 @@ def test_ingest_validates_and_scopes(client):
     r = c.post("/api/events", json=body, headers=h)
     assert r.status_code == 200 and r.json()["new"] == 2
     threads = {row[0] for row in s.conn.execute("select thread_id from events")}
-    assert threads == {"phone_mic:session1", "phone_mic:imessage:spoof"}
+    # mic audio always lands in the shared room thread, whatever thread the client claims
+    assert len(threads) == 1 and next(iter(threads)).startswith("room:")
     assert all(row[0] < 9e12 for row in s.conn.execute("select ts from events"))  # future ts clamped
     # iMessage can only come from the local watcher, not over the network
     bad = {"events": [{"source": "imessage", "external_id": "z", "thread_id": "x", "text": "x", "ts": 1}]}

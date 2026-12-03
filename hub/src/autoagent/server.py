@@ -18,6 +18,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 from autoagent.models import Event
+from autoagent import room
 from autoagent.sources.imessage import IMessageSource
 from autoagent.store import Store
 from autoagent.worker import Classifier, LiveWorker
@@ -90,6 +91,17 @@ class LabelIn(BaseModel):
     note: str | None = Field(default=None, max_length=2000)
 
 
+PHONE_CALL_MAX_S = 3 * 3600  # a phone that never reports again (suspended) stops counting as on a call
+
+
+def phone_call(devices: dict, now: float | None = None) -> dict | None:
+    now = now or time.time()
+    for dev, st in devices.items():
+        if st.get("on_call") in (True, 1, "true") and now - float(st.get("call_started") or st["updated_at"]) < PHONE_CALL_MAX_S:
+            return {"device": dev, "since": float(st.get("call_started") or st["updated_at"])}
+    return None
+
+
 def create_app(store: Store, token: str) -> FastAPI:
     app = FastAPI(title="autoagent hub", docs_url=None, redoc_url=None, openapi_url=None)
 
@@ -110,9 +122,12 @@ def create_app(store: Store, token: str) -> FastAPI:
             tid = e.thread_id if e.thread_id.startswith(f"{e.source}:") else f"{e.source}:{e.thread_id}"
             meta = {**e.meta, "device": batch.device}
             ts = e.ts if 0 < e.ts <= now + 300 else now
+            name = e.thread_name
+            if e.source in room.ROOM_SOURCES:  # iPhone + Mac mics share one stream, deduped at insert
+                tid, name = room.room_thread(ts), room.ROOM_THREAD_NAME
             for k, chunk in enumerate(chunk_text(e.text.strip(), CHUNK_CHARS)):
                 events.append(Event(source=e.source, external_id=e.external_id if k == 0 else f"{e.external_id}#{k}",
-                                    thread_id=tid, thread_name=e.thread_name, speaker=e.speaker, text=chunk,
+                                    thread_id=tid, thread_name=name, speaker=e.speaker, text=chunk,
                                     ts=ts + k * 0.001, meta=meta))
         new = store.add_events([e for e in events if e.text])
         return {"accepted": len(events), "new": new}
@@ -122,6 +137,12 @@ def create_app(store: Store, token: str) -> FastAPI:
         allowed = {k: body.status[k] for k in list(body.status)[:30] if isinstance(k, str) and len(k) <= 40}
         store.set_device_status(body.device, allowed)
         return {"ok": True}
+
+    @app.get("/api/signals", dependencies=[Depends(auth)])
+    def signals():
+        """What other devices should react to. phone_call: a paired iPhone reported that a call has
+        its microphone, so the Mac should record the room mic as that call."""
+        return {"phone_call": phone_call(store.devices())}
 
     @app.get("/api/detections", dependencies=[Depends(auth)])
     def detections(limit: int = Query(200, le=2000), min_conf: float = 0.0):

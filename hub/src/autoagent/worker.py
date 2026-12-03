@@ -13,7 +13,7 @@ from autoagent.store import Store
 
 log = logging.getLogger("autoagent.worker")
 
-SPEECH_SOURCES = {"phone_mic", "mac_mic", "call_transcript"}
+SPEECH_SOURCES = {"phone_mic", "mac_mic", "call_transcript", "room"}  # thread prefixes
 
 
 @dataclass
@@ -26,11 +26,15 @@ class WindowPolicy:
 
 MESSAGE_POLICY = WindowPolicy(debounce_s=45, max_new=12, context_items=15, context_span_s=6 * 3600)
 SPEECH_POLICY = WindowPolicy(debounce_s=12, max_new=8, context_items=10, context_span_s=10 * 60)
+# a little longer, so the other device's copy of the same words arrives (and is deduped) before classifying
+ROOM_POLICY = WindowPolicy(debounce_s=15, max_new=8, context_items=10, context_span_s=10 * 60)
 TYPED_POLICY = WindowPolicy(debounce_s=5, max_new=6, context_items=6, context_span_s=30 * 60)
 
 
 def policy_for(thread_id: str) -> WindowPolicy:
     src = thread_id.split(":", 1)[0]
+    if src == "room":
+        return ROOM_POLICY
     if src in SPEECH_SOURCES:
         return SPEECH_POLICY
     if src == "mac_typed":

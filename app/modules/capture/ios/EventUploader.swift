@@ -77,17 +77,17 @@ final class EventUploader: @unchecked Sendable {
     func stopTimer() { timer?.cancel(); timer = nil }
 
     /// Fire-and-forget device status report so the hub can tell when the phone stopped listening.
-    func postStatus(_ status: [String: Any]) {
+    func postStatus(_ status: [String: Any], completion: (@Sendable () -> Void)? = nil) {
         let (url0, tok, dev) = lock.withLock { (hubURL, token, device) }
         guard !url0.isEmpty, !tok.isEmpty,
               let url = URL(string: url0.trimmingCharacters(in: CharacterSet(charactersIn: "/")) + "/api/device_status"),
-              let body = try? JSONSerialization.data(withJSONObject: ["device": dev, "status": status]) else { return }
+              let body = try? JSONSerialization.data(withJSONObject: ["device": dev, "status": status]) else { completion?(); return }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("Bearer \(tok)", forHTTPHeaderField: "Authorization")
         req.httpBody = body
-        session.dataTask(with: req) { _, _, _ in }.resume()
+        session.dataTask(with: req) { _, _, _ in completion?() }.resume()
     }
 
     func flushSoon() {

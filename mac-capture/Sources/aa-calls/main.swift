@@ -5,7 +5,12 @@
 // (the other people) and the microphone (you), transcribes each on-device, and posts the text to
 // the autoagent hub as a call transcript. Audio is never stored or uploaded.
 //
-//   aa-calls                 watch for calls and record them
+// It also keeps the Mac's built-in microphone transcribing all the time ("room" audio, merged on the
+// hub with the iPhone's microphone so overlapping speech is classified once). When the paired iPhone
+// reports a call to the hub, what the Mac mic hears is filed as that phone call instead.
+//
+//   aa-calls                 watch for calls and record them; room mic always on
+//   aa-calls --no-room       only use the mic for calls (Mac calls, or iPhone calls via the hub)
 //   aa-calls --record 60     record for N seconds right now (testing)
 //   aa-calls --mic-users     print which apps are using the microphone and exit
 //
@@ -166,6 +171,114 @@ final class CallRecorder: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked
     }
 }
 
+
+// MARK: - the Mac's own microphone: room audio, or an iPhone call it overhears
+
+/// The built-in mic, so an always-on listener never grabs AirPods (which would drop them into
+/// low-quality headset mode for as long as we listen).
+func builtInMic() -> AudioDeviceID? {
+    var addr = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDevices,
+                                          mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+    var size: UInt32 = 0
+    guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size) == noErr else { return nil }
+    var ids = [AudioDeviceID](repeating: 0, count: Int(size) / MemoryLayout<AudioDeviceID>.size)
+    guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &ids) == noErr else { return nil }
+    for id in ids {
+        var transport: UInt32 = 0
+        var sz = UInt32(MemoryLayout<UInt32>.size)
+        var a = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyTransportType,
+                                           mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+        guard AudioObjectGetPropertyData(id, &a, 0, nil, &sz, &transport) == noErr,
+              transport == kAudioDeviceTransportTypeBuiltIn else { continue }
+        a = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyStreams,
+                                       mScope: kAudioDevicePropertyScopeInput, mElement: kAudioObjectPropertyElementMain)
+        var ssz: UInt32 = 0
+        if AudioObjectGetPropertyDataSize(id, &a, 0, nil, &ssz) == noErr, ssz > 0 { return id }
+    }
+    return nil
+}
+
+final class RoomMic: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _route: MicRoute = .off
+    private var engine: AVAudioEngine?
+    private var transcriber: LiveTranscriber?
+    private var dead = false
+    private var lastStart = Date.distantPast
+
+    var route: MicRoute {
+        get { lock.withLock { _route } }
+        set { lock.withLock { _route = newValue } }
+    }
+
+    /// Running and healthy (engine still pulling audio, analyzer still producing).
+    var healthy: Bool { lock.withLock { engine?.isRunning == true && !dead } }
+
+    func start() async throws {
+        lock.withLock { lastStart = Date(); dead = false }
+        let t = LiveTranscriber(onSegment: { [weak self] seg in self?.deliver(seg) },
+                                onError: { log("room mic: \($0)") },
+                                onEnded: { [weak self] in self?.lock.withLock { self?.dead = true } })
+        try await t.start()
+        let e = AVAudioEngine()
+        let input = e.inputNode
+        if var dev = builtInMic(), let unit = input.audioUnit {
+            AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0,
+                                 &dev, UInt32(MemoryLayout<AudioDeviceID>.size))
+        }
+        let fmt = input.outputFormat(forBus: 0)
+        guard fmt.sampleRate > 0 else { await t.stop(); throw TranscriberError.noAudioFormat }
+        input.installTap(onBus: 0, bufferSize: 4096, format: fmt) { buf, _ in t.append(buf) }
+        do { try e.start() } catch { input.removeTap(onBus: 0); await t.stop(); throw error }
+        lock.withLock { engine = e; transcriber = t }
+    }
+
+    func stop() async {
+        let (e, t) = lock.withLock { () -> (AVAudioEngine?, LiveTranscriber?) in
+            defer { engine = nil; transcriber = nil }
+            return (engine, transcriber)
+        }
+        e?.inputNode.removeTap(onBus: 0)
+        e?.stop()
+        await t?.stop()
+    }
+
+    /// Restart at most every 10 s (device changes, sleep/wake and analyzer crashes stop the engine).
+    var mayRestart: Bool { lock.withLock { Date().timeIntervalSince(lastStart) > 10 } }
+
+    private func deliver(_ seg: TranscriptSegment) {
+        let ms = Int(seg.startedAt.timeIntervalSince1970 * 1000)
+        switch route {
+        case .room:
+            let day = { let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd"; return f.string(from: seg.startedAt) }()
+            outbox.add(.init(source: "mac_mic", external_id: "\(host)-room-\(ms)", thread_id: "mac:\(day)",
+                             thread_name: "Mac microphone", speaker: "mic", text: seg.text,
+                             ts: seg.startedAt.timeIntervalSince1970))
+            log("room: \(seg.text)")
+        case .phoneCall(let since):
+            let f = DateFormatter(); f.dateFormat = "MMM d h:mm a"
+            let tid = "call_transcript:\(host)-iphone-\(Int(since))"
+            outbox.add(.init(source: "call_transcript", external_id: "\(tid)-mic-\(ms)", thread_id: tid,
+                             thread_name: "Phone call on iPhone \(f.string(from: Date(timeIntervalSince1970: since))) (Mac mic)",
+                             speaker: "mic", text: seg.text, ts: seg.startedAt.timeIntervalSince1970))
+            log("iPhone call (Mac mic): \(seg.text)")
+        case .muted, .off:
+            return
+        }
+        outbox.flush()  // reach the hub fast so the iPhone's copy of the same words is deduped, not classified
+    }
+}
+
+/// Is the paired iPhone on a call? .some(since) / .some(nil); nil if the hub couldn't be asked.
+func phoneCallSignal() async -> Double?? {
+    guard !token.isEmpty, let url = URL(string: hubURL + "/api/signals") else { return nil }
+    var req = URLRequest(url: url, timeoutInterval: 3)
+    req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+    guard let (data, resp) = try? await URLSession.shared.data(for: req),
+          (resp as? HTTPURLResponse)?.statusCode == 200 else { return nil }
+    return parsePhoneCallSignal(data)
+}
+
 // MARK: - main
 
 let flushTimer = DispatchSource.makeTimerSource(queue: .global())
@@ -190,9 +303,14 @@ if let i = args.firstIndex(of: "--record"), i + 1 < args.count, let secs = Doubl
     exit(0)
 }
 
-log("watching for calls (apps using the microphone); hub \(hubURL)")
+let roomEnabled = !args.contains("--no-room")
+log("watching for calls (apps using the microphone); room mic \(roomEnabled ? "on" : "off"); hub \(hubURL)")
 var detector = CallDetector()
 var current: CallRecorder?
+let roomMic = RoomMic()
+var micRunning = false
+var phoneCallSince: Double? = nil
+var tick = 0
 while true {
     let users = micUsers()
     if let ev = detector.sample(users, at: Date()) {
@@ -215,5 +333,21 @@ while true {
             }
         }
     }
+    if tick % 3 == 0, let sig = await phoneCallSignal(), sig != phoneCallSince {
+        log(sig != nil ? "iPhone is on a call: recording it with the Mac mic" : "iPhone call ended")
+        phoneCallSince = sig
+    }
+    let route = micRoute(macCall: current != nil, phoneCallSince: phoneCallSince, roomEnabled: roomEnabled)
+    roomMic.route = route
+    if route == .off {
+        if micRunning { await roomMic.stop(); micRunning = false }
+    } else if (!micRunning || !roomMic.healthy) && roomMic.mayRestart {
+        if micRunning { log("room mic stopped; restarting"); await roomMic.stop() }
+        do { try await roomMic.start(); micRunning = true } catch {
+            micRunning = false
+            log("room mic failed to start: \(error)")
+        }
+    }
+    tick += 1
     try await Task.sleep(for: .seconds(1))
 }
