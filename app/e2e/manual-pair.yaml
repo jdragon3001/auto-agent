@@ -1,0 +1,13 @@
+appId: com.jdragon3001.autoagent
+---
+- launchApp
+- tapOn: "Setup, tab.*"
+- tapOn: "https://your-mac.*"
+- inputText: ${URL}
+- tapOn: "token"
+- inputText: ${TOKEN}
+- hideKeyboard
+- tapOn: "Save and test"
+- extendedWaitUntil:
+    visible: "(Paired|Failed).*"
+    timeout: 25000

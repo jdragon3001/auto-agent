@@ -1,0 +1,27 @@
+[project]
+name = "autoagent"
+version = "0.1.0"
+description = "Intent watcher hub: capture, classify, log"
+authors = [
+    { name = "jdragon3001", email = "66977908+jdragon3001@users.noreply.github.com" }
+]
+requires-python = ">=3.13"
+dependencies = [
+    "anthropic>=2.16.0",
+    "fastapi>=0.165.1",
+    "httpx>=0.29.0",
+    "pydantic>=2.14.4",
+    "uvicorn[standard]>=0.55.0",
+]
+
+[project.scripts]
+autoagent = "autoagent.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.11.19,<0.12.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]

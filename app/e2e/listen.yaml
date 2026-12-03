@@ -1,0 +1,7 @@
+appId: com.jdragon3001.autoagent
+---
+- launchApp
+- tapOn: "Start listening"
+- extendedWaitUntil:
+    visible: "● (listening|error|interrupted)"
+    timeout: 90000

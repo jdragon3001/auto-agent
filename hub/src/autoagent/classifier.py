@@ -1,0 +1,183 @@
+"""Turn a window of conversation into zero or more Detections using Claude Haiku."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import time
+from dataclasses import dataclass
+from datetime import datetime
+
+from pydantic import ValidationError
+
+from autoagent.models import WindowResult
+from autoagent.redact import redact
+
+MODEL = os.environ.get("AUTOAGENT_MODEL", "claude-haiku-5-5")
+OWNER_NAME = os.environ.get("AUTOAGENT_OWNER", "Jack")
+
+SYSTEM_PROMPT = f"""You watch {OWNER_NAME}'s conversations (texts, chats, emails, and speech transcripts) and notice moments where an AI agent could usefully act. Nothing you output is executed yet; it is written to an activity log so {OWNER_NAME} can see what an agent *would* have done. Precision matters: every false alarm is noise in that log. Missing a real research or fact-check moment matters just as much.
+
+## Input
+- CONTEXT items were already evaluated. Use them only to understand the NEW items. Never report a detection on a CONTEXT item.
+- NEW items are numbered [1], [2], ... Report detections only on NEW items, using that number as event_ref.
+- "me" is {OWNER_NAME}. Other speakers are named.
+- ALREADY LOGGED lists intents recorded earlier in this conversation. Do not log the same intent again unless it has materially changed.
+- Speech transcripts contain recognition errors and no punctuation; read for meaning.
+
+## Log it when a NEW item contains one of these
+- research_question: someone wants to find out, look into, look up, investigate, or compare something. "I want to look into X", "lemme look that up", "need to figure out which vendor…".
+- fact_check: a factual claim or number that is uncertain, disputed, guessed ("pretty sure they did like 3M users last year"), or a reference that begs explanation ("she said they can't because of some compliance thing" — what compliance rule?). Only when checking it would actually inform the conversation.
+- curiosity: an open question nobody answered ("I wonder how…", "wonder why they priced it that way").
+- commitment: someone commits to a concrete future action ("I'll send the deck tonight", "will pick up the parts tomorrow", "gonna follow up with the recruiter"). This includes OTHER people promising something to {OWNER_NAME} or the group ("I'll dig up the invoice tonight and forward it"): log it with that person as owner so {OWNER_NAME} can track the follow-up. A short agreement ("yes", "will do", "bet") counts only when it accepts a concrete ask that is visible in CONTEXT; describe that ask in interpreted_intent.
+- request_to_other: someone asks a specific person to do something concrete ("can you send me the contract draft?"). When the ask is directed at {OWNER_NAME} ("can you send me $20", "lmk about the contact"), set owner to "me": it is now something {OWNER_NAME} owes.
+- reminder: "remind me", "don't let me forget", "I need to remember".
+- scheduling: proposing or agreeing a time to meet or call ("can we do Thursday at 3?").
+- decision: the group settles on a plan that implies follow-up work.
+
+## Do NOT log
+- Small talk, reactions, jokes, banter, opinions, and speculation that nobody is trying to resolve.
+- Things already done, happening right now, or trivially immediate ("omw", "grabbing it rn", "ok bet", "will do" with no identifiable task).
+- Vague intentions with no object ("gonna work on stuff").
+- Hypotheticals about strategy that are just discussion, unless someone commits to doing something about them.
+- Items that only repeat something in ALREADY LOGGED.
+
+When unsure whether a research/fact_check/curiosity moment is worth it, ask: would a 2-minute web search give the people talking something they'd want right now? If yes, log it.
+
+## Fields
+- quote: copy the exact words from the item (no paraphrase).
+- interpreted_intent: one sentence, with pronouns and references resolved from context ("the plant" -> "the closing plant Sam called about").
+- owner: "me", the speaker's name, or "group".
+- action: what an agent would do. research/curiosity/fact_check -> web_research or fact_check; commitment/reminder -> add_todo or set_reminder (or draft_message if the commitment is to send someone something); scheduling -> calendar_hold.
+- tools_needed: concrete tools from: web_search, web_fetch, gmail, calendar, reminders, notion, linear, imessage_send, slack_send, contacts, drive, github, browser, maps, finance_data, code_exec. Add a new short name only if none fit.
+- agent_prompt: a self-contained instruction an agent could run with no other context. Empty string when action is none.
+- ai_can_help: fully (agent can finish it), partially (agent can prep or draft), no (needs the human, e.g. physically drop off a package).
+- confidence: your probability that {OWNER_NAME} would agree this deserved logging.
+
+Return {{"detections": []}} when nothing in NEW qualifies. That is the most common correct answer."""
+
+
+ITEM_MAX_CHARS = 1500  # per message/segment in a prompt; long items are trimmed, not dropped
+
+
+def _clip(text: str) -> str:
+    text = redact(text)
+    return text if len(text) <= ITEM_MAX_CHARS else text[:ITEM_MAX_CHARS] + " …[trimmed]"
+
+
+def _fmt_ts(ts: float) -> str:
+    return datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M")
+
+
+def build_user_prompt(
+    thread_name: str | None,
+    source: str,
+    context: list[dict],
+    new: list[dict],
+    already_logged: list[str],
+) -> str:
+    lines = [f"CONVERSATION: {thread_name or 'unknown'} (source: {source})"]
+    if already_logged:
+        lines.append("\nALREADY LOGGED:")
+        lines += [f"- {a}" for a in already_logged]
+    if context:
+        lines.append("\nCONTEXT:")
+        lines += [f"[c] {_fmt_ts(e['ts'])} {e['speaker']}: {_clip(e['text'])}" for e in context]
+    lines.append("\nNEW:")
+    lines += [f"[{i}] {_fmt_ts(e['ts'])} {e['speaker']}: {_clip(e['text'])}" for i, e in enumerate(new, 1)]
+    return "\n".join(lines)
+
+
+@dataclass
+class ClassifyResult:
+    result: WindowResult | None
+    usage: dict
+    latency_ms: int
+    backend: str
+    error: str | None = None
+
+
+class AnthropicBackend:
+    name = "anthropic_api"
+
+    def __init__(self, model: str = MODEL, system: str | None = None):
+        import anthropic
+
+        self.model = model
+        self.system = system or SYSTEM_PROMPT
+        self.client = anthropic.Anthropic()
+
+    def classify(self, user_prompt: str) -> ClassifyResult:
+        t = time.time()
+        try:
+            resp = self.client.messages.parse(
+                model=self.model,
+                max_tokens=4000,
+                system=[{"type": "text", "text": self.system, "cache_control": {"type": "ephemeral"}}],
+                messages=[{"role": "user", "content": user_prompt}],
+                output_config={"effort": "low"},
+                output_format=WindowResult,
+            )
+        except Exception as e:  # network / API errors are recorded on the run and retried later
+            return ClassifyResult(None, {}, int((time.time() - t) * 1000), self.name, f"{type(e).__name__}: {e}")
+        usage = {
+            "input_tokens": (resp.usage.input_tokens or 0)
+            + (resp.usage.cache_read_input_tokens or 0)
+            + (resp.usage.cache_creation_input_tokens or 0),
+            "output_tokens": resp.usage.output_tokens,
+        }
+        if resp.stop_reason == "refusal":
+            return ClassifyResult(None, usage, int((time.time() - t) * 1000), self.name, "refusal")
+        if resp.stop_reason == "max_tokens" or resp.parsed_output is None:
+            return ClassifyResult(None, usage, int((time.time() - t) * 1000), self.name, f"unparsed:{resp.stop_reason}")
+        return ClassifyResult(resp.parsed_output, usage, int((time.time() - t) * 1000), self.name)
+
+
+class ClaudeCLIBackend:
+    """Development fallback: runs the classifier through the local `claude` CLI login."""
+
+    name = "claude_cli"
+
+    def __init__(self, model: str = MODEL, binary: str | None = None, timeout: int = 120, system: str | None = None):
+        self.model = model
+        self.system = system or SYSTEM_PROMPT
+        self.binary = binary or shutil.which("claude") or "claude"
+        self.timeout = timeout
+        self.schema = json.dumps(WindowResult.model_json_schema())
+
+    def classify(self, user_prompt: str) -> ClassifyResult:
+        t = time.time()
+        cmd = [
+            self.binary, "-p", "--model", self.model, "--tools", "", "--strict-mcp-config",
+            "--setting-sources", "", "--no-session-persistence", "--output-format", "json",
+            "--system-prompt", self.system, "--json-schema", self.schema,
+        ]
+        try:
+            proc = subprocess.run(cmd, input=user_prompt, capture_output=True, text=True, timeout=self.timeout)
+            data = json.loads(proc.stdout)
+        except Exception as e:  # missing binary, timeout, bad JSON: all recorded as run errors
+            return ClassifyResult(None, {}, int((time.time() - t) * 1000), self.name, f"{type(e).__name__}: {e}")
+        u = data.get("usage", {})
+        usage = {
+            "input_tokens": u.get("input_tokens", 0) + u.get("cache_read_input_tokens", 0) + u.get("cache_creation_input_tokens", 0),
+            "output_tokens": u.get("output_tokens", 0),
+        }
+        latency = int((time.time() - t) * 1000)
+        if data.get("is_error") or data.get("structured_output") is None:
+            return ClassifyResult(None, usage, latency, self.name, f"cli_error: {str(data.get('result'))[:300]}")
+        try:
+            return ClassifyResult(WindowResult.model_validate(data["structured_output"]), usage, latency, self.name)
+        except ValidationError as e:
+            return ClassifyResult(None, usage, latency, self.name, f"invalid: {e}")
+
+
+def default_backend(model: str = MODEL, system: str | None = None):
+    """Use the API when credentials exist; otherwise the logged-in Claude CLI."""
+    forced = os.environ.get("AUTOAGENT_BACKEND")
+    if forced == "cli":
+        return ClaudeCLIBackend(model, system=system)
+    if forced == "api" or os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_AUTH_TOKEN"):
+        return AnthropicBackend(model, system=system)
+    return ClaudeCLIBackend(model, system=system)

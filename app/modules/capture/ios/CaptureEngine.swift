@@ -1,0 +1,277 @@
+import AVFoundation
+import Foundation
+import Speech
+import UIKit
+import UserNotifications
+
+/// Owns the microphone, the on-device transcriber and the outbox.
+/// Keeps running in the background via the `audio` background mode.
+///
+/// Every start/stop/restart runs through one serial queue (`enqueue`), so a Stop can never be
+/// overtaken by a restart that is still starting, and two restarts can't build two pipelines.
+final class CaptureEngine: @unchecked Sendable {
+    static let shared = CaptureEngine()
+
+    enum State: String { case idle, starting, listening, interrupted, error }
+
+    private let lock = NSLock()
+    private var engine: AVAudioEngine?
+    private var transcriber: LiveTranscriber?
+    private var _state: State = .idle
+    private var _lastError: String?
+    private var wantListening = false
+    private var segmentCount = 0
+    private var restartTimes: [Date] = []
+    private var opChain: Task<Void, Never>?
+    let uploader = EventUploader()
+
+    var onSegment: (@Sendable (String, Double) -> Void)?
+    var onStatus: (@Sendable ([String: Any]) -> Void)?
+
+    private init() {
+        let nc = NotificationCenter.default
+        nc.addObserver(self, selector: #selector(handleInterruption(_:)), name: AVAudioSession.interruptionNotification, object: nil)
+        nc.addObserver(self, selector: #selector(handleRouteChange(_:)), name: AVAudioSession.routeChangeNotification, object: nil)
+        nc.addObserver(self, selector: #selector(handleMediaReset(_:)), name: AVAudioSession.mediaServicesWereResetNotification, object: nil)
+        nc.addObserver(self, selector: #selector(handleForeground), name: UIApplication.willEnterForegroundNotification, object: nil)
+        uploader.onStatus = { [weak self] _, _, _ in self?.emitStatus() }
+        loadConfig()
+    }
+
+    private var state: State { lock.withLock { _state } }
+
+    // MARK: serial operations
+
+    /// Runs `op` after every previously enqueued operation has finished.
+    @discardableResult
+    private func enqueue(_ op: @escaping @Sendable () async -> Void) -> Task<Void, Never> {
+        lock.withLock {
+            let prev = opChain
+            let t = Task {
+                await prev?.value
+                await op()
+            }
+            opChain = t
+            return t
+        }
+    }
+
+    // MARK: config
+
+    func configure(hubURL: String, token: String?, device: String) {
+        UserDefaults.standard.set(hubURL, forKey: "aa.hubURL")
+        UserDefaults.standard.set(device, forKey: "aa.device")
+        if let token, !token.isEmpty { Keychain.set(token, for: "token") }
+        loadConfig()
+        uploader.flushSoon()
+    }
+
+    private func loadConfig() {
+        uploader.setConfig(hubURL: UserDefaults.standard.string(forKey: "aa.hubURL") ?? "",
+                           token: Keychain.get("token") ?? "",
+                           device: UserDefaults.standard.string(forKey: "aa.device") ?? UIDevice.current.name)
+    }
+
+    // MARK: permissions
+
+    func requestPermissions() async -> [String: Bool] {
+        let mic = await AVAudioApplication.requestRecordPermission()
+        let speech: Bool = await withCheckedContinuation { c in
+            SFSpeechRecognizer.requestAuthorization { c.resume(returning: $0 == .authorized) }
+        }
+        let notif = (try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound])) ?? false
+        return ["microphone": mic, "speech": speech, "notifications": notif]
+    }
+
+    // MARK: start / stop
+
+    func start() async throws {
+        lock.withLock { wantListening = true; restartTimes.removeAll() }
+        var failure: Error?
+        await enqueue { [self] in
+            do { try await startPipeline() } catch { failure = error }
+        }.value
+        if let failure {
+            lock.withLock { wantListening = false }
+            setState(.error, error: failure.localizedDescription)
+            throw failure
+        }
+        uploader.startTimer()
+    }
+
+    func stop() async {
+        lock.withLock { wantListening = false }
+        await enqueue { [self] in
+            await stopPipeline()
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            setState(.idle, error: nil)
+        }.value
+        uploader.flush()
+    }
+
+    /// Builds session + transcriber + engine. On any failure, tears down whatever was built.
+    private func startPipeline() async throws {
+        await stopPipeline()
+        setState(.starting, error: nil)
+        let session = AVAudioSession.sharedInstance()
+        // playAndRecord + mixWithOthers: music/podcasts keep playing while we listen.
+        try session.setCategory(.playAndRecord, mode: .default, options: [.mixWithOthers, .defaultToSpeaker])
+        try session.setActive(true)
+
+        let t = LiveTranscriber(
+            onSegment: { [weak self] seg in self?.handleSegment(seg) },
+            onError: { [weak self] msg in self?.setState(.error, error: msg) },
+            onEnded: { [weak self] in self?.restartIfWanted(reason: "transcriber stopped") })
+        do {
+            try await t.start()
+            let engine = AVAudioEngine()
+            let input = engine.inputNode
+            let fmt = input.outputFormat(forBus: 0)
+            guard fmt.sampleRate > 0, fmt.channelCount > 0 else { throw TranscriberError.noAudioFormat }
+            input.installTap(onBus: 0, bufferSize: 4096, format: fmt) { buf, _ in t.append(buf) }
+            engine.prepare()
+            try engine.start()
+            lock.withLock {
+                self.engine = engine
+                self.transcriber = t
+            }
+        } catch {
+            await t.stop()
+            throw error
+        }
+        setState(.listening, error: nil)
+    }
+
+    private func stopPipeline() async {
+        let (e, t): (AVAudioEngine?, LiveTranscriber?) = lock.withLock {
+            let pair = (engine, transcriber)
+            engine = nil
+            transcriber = nil
+            return pair
+        }
+        e?.inputNode.removeTap(onBus: 0)
+        e?.stop()
+        await t?.stop()  // flushes the last phrase
+    }
+
+    /// Restart after an interruption/route change/crash. Serialized with start/stop, re-checks
+    /// `wantListening` when it actually runs, and backs off if restarts keep failing.
+    private func restartIfWanted(reason: String) {
+        enqueue { [self] in
+            guard lock.withLock({ wantListening }) else { return }
+            let recent = lock.withLock { () -> Int in
+                restartTimes = restartTimes.filter { Date().timeIntervalSince($0) < 120 } + [Date()]
+                return restartTimes.count
+            }
+            if recent > 5 {
+                await stopPipeline()
+                setState(.error, error: "\(reason): stopped after repeated failures. Tap Start to retry.")
+                notifyResumeNeeded()
+                return
+            }
+            do {
+                try await startPipeline()
+            } catch {
+                setState(.interrupted, error: "\(reason): could not resume (\(error.localizedDescription))")
+                notifyResumeNeeded()
+            }
+        }
+    }
+
+    // MARK: segments
+
+    private func handleSegment(_ seg: TranscriptSegment) {
+        let n = lock.withLock { () -> Int in segmentCount += 1; return segmentCount }
+        let ts = seg.startedAt.timeIntervalSince1970
+        let device = uploader.config().device
+        let id = "\(device)-\(Int(ts * 1000))-\(n)-\(UUID().uuidString.prefix(8))"
+        uploader.enqueue(.init(source: "phone_mic", external_id: id, thread_id: "phone:\(Self.dayString(seg.startedAt))",
+                               thread_name: "iPhone microphone", speaker: "mic", text: seg.text, ts: ts))
+        onSegment?(seg.text, ts)
+        emitStatus()
+    }
+
+    /// For text the user brings in by hand (pasted call transcript, typed note).
+    /// The hub splits long text into chunks, so a whole call transcript is one event here.
+    func submitText(_ text: String, source: String, threadName: String) {
+        let ts = Date().timeIntervalSince1970
+        let id = "\(uploader.config().device)-\(source)-\(UUID().uuidString)"
+        uploader.enqueue(.init(source: source, external_id: id, thread_id: "\(source):\(id)",
+                               thread_name: threadName, speaker: source == "call_transcript" ? "call" : "me",
+                               text: text, ts: ts))
+    }
+
+    // MARK: audio session events
+
+    @objc private func handleInterruption(_ note: Notification) {
+        guard let info = note.userInfo, let raw = info[AVAudioSessionInterruptionTypeKey] as? UInt,
+              let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
+        switch type {
+        case .began:
+            if lock.withLock({ wantListening }) { setState(.interrupted, error: "paused (call or other audio)") }
+        case .ended:
+            // A call ended. Try to resume; iOS allows this for audio-background apps that were
+            // recording before the interruption, but it can still refuse (then we notify).
+            restartIfWanted(reason: "interruption ended")
+        @unknown default: break
+        }
+    }
+
+    @objc private func handleRouteChange(_ note: Notification) {
+        guard let raw = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
+              let reason = AVAudioSession.RouteChangeReason(rawValue: raw) else { return }
+        // Headphones plugged/unplugged change the input format; rebuild the tap.
+        if (reason == .newDeviceAvailable || reason == .oldDeviceUnavailable) && state == .listening {
+            restartIfWanted(reason: "route change")
+        }
+    }
+
+    @objc private func handleMediaReset(_ note: Notification) { restartIfWanted(reason: "media services reset") }
+
+    @objc private func handleForeground() {
+        if state == .interrupted || state == .error { restartIfWanted(reason: "foreground") }
+        uploader.flushSoon()
+    }
+
+    private func notifyResumeNeeded() {
+        let c = UNMutableNotificationContent()
+        c.title = "autoagent stopped listening"
+        c.body = "Tap to resume listening."
+        c.sound = .default
+        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "aa.resume", content: c, trigger: nil))
+    }
+
+    // MARK: status
+
+    private func setState(_ s: State, error: String?) {
+        lock.withLock { _state = s; _lastError = error }
+        emitStatus()
+    }
+
+    func status() -> [String: Any] {
+        let cfg = uploader.config()
+        let up = uploader.stats()
+        return lock.withLock {
+            [
+                "state": _state.rawValue,
+                "error": _lastError as Any,
+                "segments": segmentCount,
+                "queued": up.queued,
+                "sent": up.sent,
+                "uploadError": up.lastError as Any,
+                "hubURL": cfg.hubURL,
+                "hasToken": !cfg.token.isEmpty,
+                "wantListening": wantListening,
+                "droppedAudio": transcriber?.droppedBuffers ?? 0,
+            ]
+        }
+    }
+
+    private func emitStatus() { onStatus?(status()) }
+
+    static func dayString(_ date: Date = Date()) -> String {
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd"
+        return f.string(from: date)
+    }
+}

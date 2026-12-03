@@ -1,0 +1,19 @@
+appId: com.jdragon3001.autoagent
+---
+- extendedWaitUntil:
+    visible: "Pair with this hub\\?"
+    timeout: 15000
+- assertVisible: "jaccs-macbook-pro.*"
+- tapOn: "Pair"
+- extendedWaitUntil:
+    visible: "Paired\\..*"
+    timeout: 20000
+- tapOn: "Done"
+- assertVisible: "Hub: .*"
+- tapOn: "Type a note.*"
+- inputText: "I'll look into what a poster printer would cost and send Alex the options tomorrow"
+- tapOn: "Add to the log"
+- tapOn: "Send note"
+- extendedWaitUntil:
+    visible: ".*1 sent.*"
+    timeout: 30000

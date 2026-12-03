@@ -1,0 +1,5 @@
+# Plain-http pairing links are rejected outright (no prompt).
+appId: com.jdragon3001.autoagent
+---
+- assertNotVisible: "Pair with this hub\\?"
+- assertVisible: "Not paired with a hub.*"

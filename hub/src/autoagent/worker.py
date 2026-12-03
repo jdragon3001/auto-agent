@@ -1,0 +1,126 @@
+"""Batch pending events per thread and run the classifier on them."""
+
+from __future__ import annotations
+
+import json
+import logging
+import time
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+
+from autoagent.classifier import ClassifyResult, build_user_prompt, default_backend
+from autoagent.store import Store
+
+log = logging.getLogger("autoagent.worker")
+
+SPEECH_SOURCES = {"phone_mic", "mac_mic", "call_transcript"}
+
+
+@dataclass
+class WindowPolicy:
+    debounce_s: float      # wait this long after the last new item before classifying
+    max_new: int           # classify immediately once this many new items pile up
+    context_items: int     # how many earlier items to include as context
+    context_span_s: float  # ...but only from this far back
+
+
+MESSAGE_POLICY = WindowPolicy(debounce_s=45, max_new=12, context_items=15, context_span_s=6 * 3600)
+SPEECH_POLICY = WindowPolicy(debounce_s=12, max_new=8, context_items=10, context_span_s=10 * 60)
+TYPED_POLICY = WindowPolicy(debounce_s=5, max_new=6, context_items=6, context_span_s=30 * 60)
+
+
+def policy_for(thread_id: str) -> WindowPolicy:
+    src = thread_id.split(":", 1)[0]
+    if src in SPEECH_SOURCES:
+        return SPEECH_POLICY
+    if src == "mac_typed":
+        return TYPED_POLICY
+    return MESSAGE_POLICY
+
+
+class Classifier:
+    def __init__(self, store: Store, backend=None):
+        self.store = store
+        self.backend = backend or default_backend()
+
+    def classify_window(self, thread_id: str, new_rows: list, now: float | None = None) -> tuple[int, int]:
+        """Classify one batch of NEW events. Returns (run_id, detection count)."""
+        if not new_rows:
+            return 0, 0
+        pol = policy_for(thread_id)
+        first_ts = new_rows[0]["ts"]
+        context = self.store.context_events(thread_id, first_ts, first_ts - pol.context_span_s, pol.context_items)
+        created_at = now if now is not None else time.time()
+        prior = self.store.recent_detections(thread_id, created_at - 24 * 3600, created_at)
+        already = [json.loads(d["data"])["interpreted_intent"] for d in prior][-15:]
+        prompt = build_user_prompt(
+            new_rows[-1]["thread_name"],
+            new_rows[-1]["source"],
+            [dict(r) for r in context],
+            [dict(r) for r in new_rows],
+            already,
+        )
+        ids = [r["id"] for r in new_rows]
+        run_id = self.store.start_run(thread_id, ids, self.backend.model, self.backend.name)
+        try:
+            res = self.backend.classify(prompt)
+        except Exception as e:  # any backend crash is a recorded, retry-limited failure
+            res = ClassifyResult(None, {}, 0, self.backend.name, f"{type(e).__name__}: {e}")
+        dets = []
+        if res.result is not None:
+            for d in res.result.detections:
+                if 1 <= d.event_ref <= len(new_rows):
+                    dets.append((new_rows[d.event_ref - 1]["id"], d))
+                else:
+                    log.warning("dropping detection with out-of-range ref %s", d.event_ref)
+        self.store.finish_run(run_id, ids, dets, res.usage, res.latency_ms, res.error, created_at=created_at)
+        if res.error:
+            log.warning("run %s on %s failed: %s", run_id, thread_id, res.error)
+        return run_id, len(dets)
+
+
+class LiveWorker:
+    """Polls the store and classifies threads whose new items have gone quiet."""
+
+    def __init__(self, store: Store, classifier: Classifier, max_parallel: int = 4, retry_after_s: float = 60):
+        self.store = store
+        self.classifier = classifier
+        self.pool = ThreadPoolExecutor(max_parallel)
+        self.inflight: set[str] = set()
+        self.failed_at: dict[str, float] = {}
+        self.retry_after_s = retry_after_s
+        self.last_error: str | None = None
+
+    def tick(self, now: float | None = None) -> int:
+        now = now or time.time()
+        started = 0
+        for row in self.store.pending_threads():
+            tid = row["thread_id"]
+            if tid in self.inflight or now - self.failed_at.get(tid, 0) < self.retry_after_s:
+                continue
+            pol = policy_for(tid)
+            quiet = now - row["last_received"] >= pol.debounce_s
+            if quiet or row["n"] >= pol.max_new:
+                self.inflight.add(tid)
+                self.pool.submit(self._run, tid)
+                started += 1
+        return started
+
+    def _run(self, tid: str) -> None:
+        try:
+            pol = policy_for(tid)
+            rows = self.store.pending_events(tid, pol.max_new)
+            run_id, n = self.classifier.classify_window(tid, rows)
+            err = next(iter(self.store.query("select error from runs where id=?", (run_id,))), None)
+            if err and err[0]:
+                self.failed_at[tid] = time.time()
+                raise RuntimeError(err[0])
+            else:
+                self.failed_at.pop(tid, None)
+            log.info("classified %d new in %s -> %d detections", len(rows), tid, n)
+        except Exception as e:
+            log.warning("classification failed on %s: %s", tid, e)
+            self.failed_at[tid] = time.time()
+            self.last_error = f"{type(e).__name__}: {e}"
+        finally:
+            self.inflight.discard(tid)

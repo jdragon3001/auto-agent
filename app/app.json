@@ -1,0 +1,58 @@
+{
+  "expo": {
+    "name": "autoagent",
+    "slug": "autoagent",
+    "scheme": "autoagent",
+    "version": "0.1.0",
+    "orientation": "portrait",
+    "icon": "./assets/icon.png",
+    "userInterfaceStyle": "automatic",
+    "ios": {
+      "supportsTablet": false,
+      "bundleIdentifier": "com.jdragon3001.autoagent",
+      "deploymentTarget": "26.0",
+      "infoPlist": {
+        "UIBackgroundModes": [
+          "audio"
+        ],
+        "NSMicrophoneUsageDescription": "autoagent listens so it can notice things you say you'll do or want to look into. Audio is transcribed on this iPhone and never uploaded.",
+        "NSSpeechRecognitionUsageDescription": "Speech is transcribed on this iPhone so autoagent can log intents from conversations.",
+        "LSSupportsOpeningDocumentsInPlace": false,
+        "CFBundleDocumentTypes": [
+          {
+            "CFBundleTypeName": "Audio recording",
+            "CFBundleTypeRole": "Viewer",
+            "LSHandlerRank": "Alternate",
+            "LSItemContentTypes": [
+              "public.audio",
+              "public.mpeg-4-audio",
+              "com.apple.m4a-audio",
+              "com.apple.coreaudio-format"
+            ]
+          }
+        ],
+        "ITSAppUsesNonExemptEncryption": false
+      },
+      "appleTeamId": "YOUR_TEAM_ID"
+    },
+    "android": {
+      "package": "com.jdragon3001.autoagent",
+      "adaptiveIcon": {
+        "backgroundColor": "#E6F4FE",
+        "foregroundImage": "./assets/android-icon-foreground.png",
+        "backgroundImage": "./assets/android-icon-background.png",
+        "monochromeImage": "./assets/android-icon-monochrome.png"
+      },
+      "predictiveBackGestureEnabled": false
+    },
+    "web": {
+      "favicon": "./assets/favicon.png",
+      "output": "single"
+    },
+    "plugins": [
+      "expo-router",
+      "expo-secure-store",
+      "expo-status-bar"
+    ]
+  }
+}

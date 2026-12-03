@@ -1,0 +1,17 @@
+# deps / builds
+node_modules/
+.venv/
+__pycache__/
+*.pyc
+.build/
+app/ios/
+app/android/
+app/.expo/
+app/dist/
+# local data (never commit captured conversations or tokens)
+*.db
+*.db-wal
+*.db-shm
+.env
+.env.*
+.DS_Store

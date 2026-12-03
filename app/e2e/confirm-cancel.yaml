@@ -1,0 +1,10 @@
+# Opened link to a foreign hub: must ask, show the host, and Cancel must leave the app unpaired.
+appId: com.jdragon3001.autoagent
+---
+- extendedWaitUntil:
+    visible: "Pair with this hub\\?"
+    timeout: 15000
+- assertVisible: "attacker.example"
+- tapOn: "Cancel"
+- assertNotVisible: "Pair with this hub\\?"
+- assertVisible: "Not paired with a hub.*"
