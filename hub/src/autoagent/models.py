@@ -62,7 +62,20 @@ class Detection(BaseModel):
     agent_prompt: str = Field(description="The self-contained prompt you would hand an agent to do it; empty if action is none")
     urgency: Literal["now", "today", "this_week", "someday"]
     confidence: float = Field(ge=0, le=1)
+    watch_keywords: list[str] = Field(
+        default_factory=list,
+        description="2-5 distinctive words or names likely to appear when this gets done or comes up again (e.g. ['PS5', 'Xbox'])")
+
+
+class Resolution(BaseModel):
+    """An OPEN TASK that a NEW item shows is done."""
+
+    task_id: int = Field(description="The T-number of the open task")
+    event_ref: int = Field(description="The [n] of the NEW item that completes it")
+    evidence: str = Field(description="Exact words from that item showing it is done")
+    outcome: str = Field(description="The result worth remembering, e.g. 'The PS5 was found (in the basement closet)'; for answered questions, the answer")
 
 
 class WindowResult(BaseModel):
     detections: list[Detection] = Field(description="Empty when nothing in the NEW items is actionable")
+    resolved: list[Resolution] = Field(default_factory=list, description="Open tasks that NEW items complete. Usually empty")

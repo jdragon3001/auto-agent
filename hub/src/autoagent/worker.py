@@ -53,12 +53,17 @@ class Classifier:
         created_at = now if now is not None else time.time()
         prior = self.store.recent_detections(thread_id, created_at - 24 * 3600, created_at)
         already = [json.loads(d["data"])["interpreted_intent"] for d in prior][-15:]
+        candidates = self.store.open_tasks_for(thread_id, [r["text"] for r in new_rows],
+                                               [r["speaker"] for r in new_rows], created_at)
+        open_tasks = [{"id": t["id"], "title": t["title"], "owner": t["owner"], "thread_name": t["thread_name"],
+                       "watch": json.loads(t["watch"]), "same_thread": t["thread_id"] == thread_id} for t in candidates]
         prompt = build_user_prompt(
             new_rows[-1]["thread_name"],
             new_rows[-1]["source"],
             [dict(r) for r in context],
             [dict(r) for r in new_rows],
             already,
+            open_tasks,
         )
         ids = [r["id"] for r in new_rows]
         run_id = self.store.start_run(thread_id, ids, self.backend.model, self.backend.name)
@@ -74,6 +79,16 @@ class Classifier:
                 else:
                     log.warning("dropping detection with out-of-range ref %s", d.event_ref)
         self.store.finish_run(run_id, ids, dets, res.usage, res.latency_ms, res.error, created_at=created_at)
+        if res.result is not None:
+            offered = {t["id"] for t in open_tasks}
+            for r in res.result.resolved:
+                # only tasks we actually showed, and only real NEW items, can close a task
+                if r.task_id in offered and 1 <= r.event_ref <= len(new_rows):
+                    ev = new_rows[r.event_ref - 1]
+                    if self.store.resolve_task(r.task_id, "classifier", ev["id"], r.evidence, r.outcome, at=ev["ts"]):
+                        log.info("task %s resolved by event %s: %s", r.task_id, ev["id"], r.outcome)
+                else:
+                    log.warning("ignoring resolution of task %s (not offered or bad ref %s)", r.task_id, r.event_ref)
         if res.error:
             log.warning("run %s on %s failed: %s", run_id, thread_id, res.error)
         return run_id, len(dets)

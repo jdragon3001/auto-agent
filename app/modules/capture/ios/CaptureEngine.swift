@@ -105,6 +105,7 @@ final class CaptureEngine: @unchecked Sendable {
 
     func stop() async {
         lock.withLock { wantListening = false }
+        cancelResumeReminder()
         await enqueue { [self] in
             await stopPipeline()
             try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
@@ -120,6 +121,7 @@ final class CaptureEngine: @unchecked Sendable {
         let session = AVAudioSession.sharedInstance()
         // playAndRecord + mixWithOthers: music/podcasts keep playing while we listen.
         try session.setCategory(.playAndRecord, mode: .default, options: [.mixWithOthers, .defaultToSpeaker])
+        try? session.setPrefersNoInterruptionsFromSystemAlerts(true)  // incoming-call banners etc. don't stop us
         try session.setActive(true)
 
         let t = LiveTranscriber(
@@ -143,6 +145,7 @@ final class CaptureEngine: @unchecked Sendable {
             await t.stop()
             throw error
         }
+        cancelResumeReminder()
         setState(.listening, error: nil)
     }
 
@@ -212,7 +215,12 @@ final class CaptureEngine: @unchecked Sendable {
               let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
         switch type {
         case .began:
-            if lock.withLock({ wantListening }) { setState(.interrupted, error: "paused (call or other audio)") }
+            if lock.withLock({ wantListening }) {
+                setState(.interrupted, error: "paused (call, dictation or other audio)")
+                // iOS may suspend us without ever sending `.ended`, so schedule the reminder now,
+                // while we're still running. A successful resume cancels it.
+                scheduleResumeReminder(after: 90)
+            }
         case .ended:
             // A call ended. Try to resume; iOS allows this for audio-background apps that were
             // recording before the interruption, but it can still refuse (then we notify).
@@ -243,12 +251,20 @@ final class CaptureEngine: @unchecked Sendable {
         uploader.flushSoon()
     }
 
-    private func notifyResumeNeeded() {
+    private func notifyResumeNeeded() { scheduleResumeReminder(after: nil) }
+
+    private func scheduleResumeReminder(after seconds: TimeInterval?) {
         let c = UNMutableNotificationContent()
         c.title = "autoagent stopped listening"
-        c.body = "Tap to resume listening."
+        c.body = "A call, dictation or other audio paused it. Tap to resume."
         c.sound = .default
-        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "aa.resume", content: c, trigger: nil))
+        let trigger = seconds.map { UNTimeIntervalNotificationTrigger(timeInterval: $0, repeats: false) }
+        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "aa.resume", content: c, trigger: trigger))
+    }
+
+    private func cancelResumeReminder() {
+        UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: ["aa.resume"])
+        UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: ["aa.resume"])
     }
 
     // MARK: status

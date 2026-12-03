@@ -44,7 +44,7 @@
 <body>
 <header>
   <h1>autoagent</h1>
-  <div class="tabs"><button data-tab="log" class="on">Activity log</button><button data-tab="feed">Raw feed</button></div>
+  <div class="tabs"><button data-tab="log" class="on">Activity log</button><button data-tab="tasks">Tasks</button><button data-tab="feed">Raw feed</button></div>
   <div class="filters">
     <label class="muted">min confidence <select id="minconf"><option>0</option><option>0.3</option><option selected>0.5</option><option>0.7</option></select></label>
     <input id="q" placeholder="filter text…">
@@ -54,6 +54,7 @@
 <main>
   <section class="stats" id="stats"></section>
   <section id="log"></section>
+  <section id="tasks" hidden></section>
   <section id="feed" class="feed" hidden></section>
 </main>
 <script>
@@ -94,6 +95,8 @@ async function loadStats() {
   }
   box.append(stat(s.events, "events captured"), stat(s.detections, "detections"), stat(s.pending, "waiting to classify"),
     stat(s.run_errors, "classifier errors"),
+    stat((s.tasks || {}).open || 0, "open tasks"), stat((s.tasks || {}).done || 0, "tasks done"),
+    ...Object.entries(s.devices || {}).map(([n, d]) => stat(d.state, `${n} · ${d.app_state || ""} · ${d.seconds_ago}s ago`)),
     el("div", { class: "stat" }, el("span", {}, "would-do actions"), bars(s.detections_by_action)),
     el("div", { class: "stat" }, el("span", {}, "tools needed"), bars(s.tools_needed)),
     el("div", { class: "stat" }, el("span", {}, "events by source"), bars(s.events_by_source)));
@@ -121,9 +124,57 @@ async function loadLog() {
       el("div", { class: "intent" }, d.interpreted_intent),
       el("div", { class: "meta" }, `AI can help: ${d.ai_can_help} · urgency ${d.urgency} · tools: ${d.tools_needed.join(", ") || "none"}`),
       d.agent_prompt ? el("details", {}, el("summary", {}, "agent prompt it would run"), el("pre", {}, d.agent_prompt)) : null,
+      briefDetails(r.id),
       el("div", { class: "meta" }, "full message: " + r.event_text.slice(0, 400)),
       el("div", { class: "actions" }, ...btns)));
   }
+}
+
+function briefDetails(detId) {
+  const box = el("div");
+  const det = el("details", { ontoggle: async () => {
+    if (!det.open || box.dataset.loaded) return;
+    box.dataset.loaded = "1";
+    try {
+      const b = await api(`/api/briefs/${detId}`);
+      if (!b.data) { box.append(el("p", { class: "muted" }, "Brief failed: " + ((b.meta || {}).error || "unknown"))); return; }
+      const d = b.data, m = b.meta || {};
+      box.append(
+        el("div", { class: "meta" }, el("span", { class: "pill" }, d.verdict), el("span", { class: "pill" }, d.project + " " + d.project_confidence.toFixed(2)),
+          el("span", {}, `${m.model || ""} · $${(m.cost_usd || 0).toFixed(3)} · ${Math.round((m.latency_ms || 0) / 1000)}s`)),
+        el("p", { class: "intent" }, d.resolved_intent), el("p", {}, d.summary),
+        el("ul", {}, ...d.key_facts.map(f => el("li", {}, f.fact + " ", el("span", { class: "muted" }, "(" + f.source + ")")))),
+        d.open_questions.length ? el("p", { class: "muted" }, "Open: " + d.open_questions.join(" · ")) : null,
+        el("pre", {}, d.refined_agent_prompt),
+        el("p", { class: "muted" }, "Sources: " + d.sources_consulted.join(", ")));
+    } catch (e) { box.append(el("p", { class: "muted" }, "No brief (yet). Briefs are made for confident new detections.")); }
+  }}, el("summary", {}, "context brief"), box);
+  return det;
+}
+
+async function loadTasks() {
+  const [open, done, dismissed] = await Promise.all(["open", "done", "dismissed"].map(st => api(`/api/tasks?status=${st}&limit=300`)));
+  const box = document.getElementById("tasks"); box.replaceChildren();
+  const q = document.getElementById("q").value.toLowerCase();
+  const keep = t => !q || JSON.stringify(t).toLowerCase().includes(q);
+  const act = (t, status, label) => el("button", { onclick: async () => {
+    await api(`/api/tasks/${t.id}`, { method: "POST", body: JSON.stringify({ status }) }); loadTasks(); } }, label);
+  box.append(el("h3", {}, `Open (${open.length})`));
+  for (const t of open.filter(keep)) box.append(el("div", { class: "card" },
+    el("div", { class: "meta" }, el("span", {}, fmt(t.created_at)), el("span", { class: "pill" }, t.intent_type), el("span", {}, t.thread_name || ""),
+      el("span", {}, "owner " + t.owner), el("span", {}, "watching: " + t.watch.join(", "))),
+    el("div", { class: "intent" }, t.title),
+    el("div", { class: "quote" }, `${t.source_speaker}: “${t.source_text.slice(0, 300)}”`),
+    el("div", { class: "actions" }, act(t, "done", "✓ done"), act(t, "dismissed", "✗ dismiss"))));
+  box.append(el("h3", {}, `Done automatically or by you (${done.length})`));
+  for (const t of done.filter(keep)) box.append(el("div", { class: "card" },
+    el("div", { class: "meta" }, el("span", {}, "done " + fmt(t.resolved_at)), el("span", { class: "pill" }, "by " + t.resolved_by), el("span", {}, t.thread_name || "")),
+    el("div", { class: "intent" }, t.outcome || t.title),
+    el("div", { class: "muted" }, "Task: " + t.title),
+    t.evidence ? el("div", { class: "quote" }, "“" + t.evidence + "”") : null,
+    el("div", { class: "actions" }, act(t, "open", "↺ reopen"))));
+  if (dismissed.length) box.append(el("details", {}, el("summary", {}, `Dismissed (${dismissed.length})`),
+    ...dismissed.filter(keep).map(t => el("div", { class: "card low" }, el("div", {}, t.title), el("div", { class: "muted" }, t.outcome || "")))));
 }
 
 async function loadFeed() {
@@ -135,15 +186,15 @@ async function loadFeed() {
 
 let tab = "log";
 async function refresh() {
-  try { document.getElementById("err").textContent = ""; await loadStats(); tab === "log" ? await loadLog() : await loadFeed(); }
+  try { document.getElementById("err").textContent = ""; await loadStats(); tab === "log" ? await loadLog() : tab === "tasks" ? await loadTasks() : await loadFeed(); }
   catch (e) { document.getElementById("err").textContent = TOKEN ? e.message : "Open the link printed by `autoagent serve` (it carries the token)."; }
 }
 document.querySelectorAll(".tabs button").forEach(b => b.addEventListener("click", () => {
   tab = b.dataset.tab; document.querySelectorAll(".tabs button").forEach(x => x.classList.toggle("on", x === b));
-  document.getElementById("log").hidden = tab !== "log"; document.getElementById("feed").hidden = tab !== "feed"; refresh();
+  for (const id of ["log", "tasks", "feed"]) document.getElementById(id).hidden = tab !== id; refresh();
 }));
 document.getElementById("minconf").addEventListener("change", refresh);
-document.getElementById("q").addEventListener("input", () => loadLog());
+document.getElementById("q").addEventListener("input", () => tab === "tasks" ? loadTasks() : loadLog());
 refresh(); setInterval(() => { if (!document.hidden && !document.activeElement?.closest?.(".actions")) refresh(); }, 15000);
 </script>
 </body>

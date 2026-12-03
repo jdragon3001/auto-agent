@@ -75,6 +75,26 @@ create table if not exists devices (
     updated_at real not null
 );
 
+create table if not exists tasks (
+    id integer primary key,
+    detection_id integer not null unique references detections(id),
+    thread_id text not null,
+    thread_name text,
+    title text not null,                 -- the detection's interpreted intent
+    owner text not null,
+    intent_type text not null,
+    watch text not null default '[]',    -- JSON list of keywords/names
+    people text not null default '[]',   -- speakers involved
+    status text not null default 'open', -- open | done | dismissed
+    created_at real not null,
+    resolved_at real,
+    resolved_event_id integer references events(id),
+    evidence text,
+    outcome text,
+    resolved_by text                     -- classifier | context_agent | user
+);
+create index if not exists tasks_status on tasks(status, created_at);
+
 create table if not exists cursors (
     source text primary key,
     value text not null,
@@ -101,6 +121,15 @@ class Store:
         cols = {r[1] for r in self.conn.execute("pragma table_info(events)")}
         if "attempts" not in cols:
             self.conn.execute("alter table events add column attempts integer not null default 0")
+        with self.conn:  # detections from before tasks existed become open tasks once
+            self.conn.execute(
+                """insert or ignore into tasks (detection_id, thread_id, thread_name, title, owner, intent_type, watch,
+                       people, created_at)
+                   select d.id, d.thread_id, e.thread_name, json_extract(d.data,'$.interpreted_intent'),
+                          json_extract(d.data,'$.owner'), d.intent_type, coalesce(json_extract(d.data,'$.watch_keywords'),'[]'),
+                          json_array(e.speaker), d.created_at
+                   from detections d join events e on e.id=d.event_id
+                   where d.action != 'none' and d.id not in (select detection_id from tasks)""")
         try:
             self.path.chmod(0o600)
         except OSError:
@@ -200,14 +229,20 @@ class Store:
                     [(run_id, i, MAX_ATTEMPTS) for i in event_ids],
                 )
             thread = self.conn.execute("select thread_id from runs where id=?", (run_id,)).fetchone()[0]
-            self.conn.executemany(
-                """insert into detections (run_id, event_id, thread_id, created_at, intent_type, action, confidence, data)
-                   values (?,?,?,?,?,?,?,?)""",
-                [
-                    (run_id, eid, thread, now, d.intent_type, d.action, d.confidence, d.model_dump_json())
-                    for eid, d in detections
-                ],
-            )
+            for eid, d in detections:
+                cur = self.conn.execute(
+                    """insert into detections (run_id, event_id, thread_id, created_at, intent_type, action, confidence, data)
+                       values (?,?,?,?,?,?,?,?)""",
+                    (run_id, eid, thread, now, d.intent_type, d.action, d.confidence, d.model_dump_json()),
+                )
+                if d.action != "none":
+                    ev = self.conn.execute("select thread_name, speaker from events where id=?", (eid,)).fetchone()
+                    self.conn.execute(
+                        """insert or ignore into tasks (detection_id, thread_id, thread_name, title, owner, intent_type,
+                           watch, people, created_at) values (?,?,?,?,?,?,?,?,?)""",
+                        (cur.lastrowid, thread, ev["thread_name"], d.interpreted_intent, d.owner, d.intent_type,
+                         json.dumps(d.watch_keywords[:8]), json.dumps([ev["speaker"]]), now),
+                    )
 
     def list_detections(self, limit: int = 200, min_conf: float = 0.0) -> list[dict]:
         with self._lock:
@@ -261,7 +296,56 @@ class Store:
                 "detections_by_action": by_action,
                 "tools_needed": dict(sorted(tools.items(), key=lambda kv: -kv[1])),
                 "labels": {r[0]: r[1] for r in self.conn.execute("select verdict, count(*) from labels group by verdict")},
+                "tasks": {r[0]: r[1] for r in self.conn.execute("select status, count(*) from tasks group by status")},
             }
+
+    # ---- tasks ---------------------------------------------------------
+    def open_tasks_for(self, thread_id: str, texts: list[str], speakers: list[str], now: float,
+                       limit: int = 8, max_age_days: float = 21) -> list[sqlite3.Row]:
+        """Open tasks a new batch might complete: same conversation first, then tasks elsewhere whose
+        watch keywords or people appear in the batch (a task asked in one chat can be done in another)."""
+        rows = self.query(
+            "select * from tasks where status='open' and created_at>=? and created_at<=? order by created_at desc limit 300",
+            (now - max_age_days * 86400, now))
+        blob = " ".join(texts).lower()
+        who = {s.lower().split()[0] for s in speakers if s and s not in ("me", "mic")}
+        same, other = [], []
+        for r in rows:
+            if r["thread_id"] == thread_id:
+                same.append(r)
+                continue
+            kws = [k.lower() for k in json.loads(r["watch"]) if len(k) > 2]
+            ppl = {p.lower().split()[0] for p in json.loads(r["people"]) if p and p not in ("me", "mic")}
+            if any(k in blob for k in kws) or (who & ppl):
+                other.append(r)
+        return (same + other)[:limit]
+
+    def resolve_task(self, task_id: int, by: str, event_id: int | None = None, evidence: str | None = None,
+                     outcome: str | None = None, status: str = "done", at: float | None = None) -> bool:
+        with self._lock, self.conn:
+            cur = self.conn.execute(
+                """update tasks set status=?, resolved_at=?, resolved_event_id=?, evidence=?, outcome=?, resolved_by=?
+                   where id=? and status='open'""",
+                (status, at or time.time(), event_id, evidence, outcome, by, task_id))
+            return cur.rowcount == 1
+
+    def list_tasks(self, status: str | None = None, limit: int = 200) -> list[dict]:
+        sql = """select t.*, e.text as source_text, e.speaker as source_speaker, e.source as source, e.ts as source_ts,
+                        re.text as resolved_text
+                 from tasks t join detections d on d.id=t.detection_id join events e on e.id=d.event_id
+                 left join events re on re.id=t.resolved_event_id"""
+        args: list = []
+        if status:
+            sql += " where t.status=?"
+            args.append(status)
+        sql += " order by coalesce(t.resolved_at, t.created_at) desc limit ?"
+        args.append(limit)
+        out = []
+        for r in self.query(sql, args):
+            item = dict(r)
+            item["watch"], item["people"] = json.loads(item["watch"]), json.loads(item["people"])
+            out.append(item)
+        return out
 
     # ---- devices -------------------------------------------------------
     def set_device_status(self, device: str, status: dict) -> None:

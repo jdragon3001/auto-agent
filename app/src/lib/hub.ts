@@ -22,6 +22,23 @@ export type Detection = {
   };
 };
 
+export type Task = {
+  id: number;
+  title: string;
+  owner: string;
+  intent_type: string;
+  thread_name: string | null;
+  status: 'open' | 'done' | 'dismissed';
+  watch: string[];
+  created_at: number;
+  resolved_at: number | null;
+  resolved_by: string | null;
+  evidence: string | null;
+  outcome: string | null;
+  source_text: string;
+  source_speaker: string;
+};
+
 export type Stats = {
   events: number;
   pending: number;
@@ -57,6 +74,9 @@ export const hub = {
   health: (cfg: HubConfig) => call<{ ok: boolean }>(cfg, '/api/health', undefined, 6000),
   stats: (cfg: HubConfig) => call<Stats>(cfg, '/api/stats'),
   detections: (cfg: HubConfig, minConf: number) => call<Detection[]>(cfg, `/api/detections?limit=300&min_conf=${minConf}`),
+  tasks: (cfg: HubConfig, status: 'open' | 'done') => call<Task[]>(cfg, `/api/tasks?status=${status}&limit=200`),
+  setTask: (cfg: HubConfig, id: number, status: 'open' | 'done' | 'dismissed') =>
+    call<{ ok: boolean }>(cfg, `/api/tasks/${id}`, { method: 'POST', body: JSON.stringify({ status }) }),
   label: (cfg: HubConfig, id: number, verdict: 'correct' | 'wrong' | 'partly') =>
     call<{ id: number }>(cfg, `/api/detections/${id}/label`, { method: 'POST', body: JSON.stringify({ verdict }) }),
 };

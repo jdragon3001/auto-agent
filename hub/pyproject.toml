@@ -10,6 +10,7 @@ dependencies = [
     "anthropic>=2.16.0",
     "fastapi>=0.165.1",
     "httpx>=0.29.0",
+    "mcp>=2.3.0",
     "pydantic>=2.14.4",
     "uvicorn[standard]>=0.55.0",
 ]

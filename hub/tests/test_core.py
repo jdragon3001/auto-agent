@@ -253,3 +253,12 @@ def test_device_status_roundtrip(client):
     assert c.post("/api/device_status", json={"device": "iphone", "status": {"state": "listening", "segments": 3}}, headers=h).status_code == 200
     d = c.get("/api/stats", headers=h).json()["devices"]["iphone"]
     assert d["state"] == "listening" and d["segments"] == 3 and d["seconds_ago"] <= 1
+
+
+def test_stale_listening_device_flagged(client):
+    c, s = client
+    h = {"Authorization": "Bearer tok"}
+    c.post("/api/device_status", json={"device": "iphone", "status": {"state": "interrupted", "wantListening": True}}, headers=h)
+    s.execute("update devices set updated_at=updated_at-900")
+    health = c.get("/api/stats", headers=h).json()["health"]
+    assert health["device:iphone"]["ok"] is False and "silent for 15 min" in health["device:iphone"]["error"]

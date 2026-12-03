@@ -4,6 +4,7 @@ import { FlatList, Pressable, RefreshControl, StyleSheet, Text, View } from 'rea
 
 import { Detection, hub, Stats } from '../lib/hub';
 import { useHub } from '../lib/HubContext';
+import { TaskList } from '../lib/TaskList';
 import { useTheme } from '../lib/theme';
 
 const CONF_LEVELS = [0, 0.5, 0.7];
@@ -14,6 +15,7 @@ export default function LogScreen() {
   const [items, setItems] = useState<Detection[]>([]);
   const [stats, setStats] = useState<Stats | null>(null);
   const [minConf, setMinConf] = useState(0.5);
+  const [view, setView] = useState<'tasks' | 'detections'>('tasks');
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
 
@@ -48,7 +50,7 @@ export default function LogScreen() {
     <FlatList
       style={{ backgroundColor: t.bg }}
       contentContainerStyle={{ padding: 12, gap: 10 }}
-      data={items}
+      data={view === 'detections' ? items : []}
       keyExtractor={(d) => String(d.id)}
       refreshControl={<RefreshControl refreshing={loading} onRefresh={load} />}
       ListHeaderComponent={
@@ -59,13 +61,21 @@ export default function LogScreen() {
                 <Text key={name} style={{ color: t.bad }}>Hub {name} problem: {h.error}{h.hint ? ` (${h.hint})` : ''}</Text>
               ))
             : null}
+          <View style={styles.row}>
+            {(['tasks', 'detections'] as const).map((v) => (
+              <Pressable key={v} onPress={() => setView(v)} style={[styles.chip, { borderColor: v === view ? t.accent : t.line }]}>
+                <Text style={{ color: v === view ? t.accent : t.text, fontWeight: '600' }}>{v === 'tasks' ? 'Tasks' : 'Detections'}</Text>
+              </Pressable>
+            ))}
+          </View>
+          {view === 'tasks' ? <TaskList /> : null}
           {stats ? (
             <Text style={{ color: t.muted }}>
               {stats.events} captured · {stats.detections} detections · {stats.pending} pending
               {stats.run_errors ? ` · ${stats.run_errors} classifier errors` : ''}
             </Text>
           ) : null}
-          <View style={styles.row}>
+          {view === 'detections' ? <View style={styles.row}>
             <Text style={{ color: t.muted }}>Min confidence</Text>
             {CONF_LEVELS.map((c) => (
               <Pressable key={c} onPress={() => setMinConf(c)}
@@ -73,10 +83,10 @@ export default function LogScreen() {
                 <Text style={{ color: c === minConf ? t.accent : t.text }}>{c}</Text>
               </Pressable>
             ))}
-          </View>
+          </View> : null}
         </View>
       }
-      ListEmptyComponent={!loading ? <Text style={{ color: t.muted }}>No detections yet.</Text> : undefined}
+      ListEmptyComponent={!loading && view === 'detections' ? <Text style={{ color: t.muted }}>No detections yet.</Text> : undefined}
       renderItem={({ item: d }) => (
         <View style={[styles.card, { backgroundColor: t.card, borderColor: t.line, opacity: d.data.confidence < 0.5 ? 0.7 : 1 }]}>
           <Text style={[styles.meta, { color: t.muted }]}>

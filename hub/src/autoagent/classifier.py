@@ -44,6 +44,18 @@ SYSTEM_PROMPT = f"""You watch {OWNER_NAME}'s conversations (texts, chats, emails
 - Hypotheticals about strategy that are just discussion, unless someone commits to doing something about them.
 - Items that only repeat something in ALREADY LOGGED.
 
+## Completing open tasks
+OPEN TASKS were logged earlier. If a NEW item shows one is finished, add it to `resolved`:
+- Done means it actually happened or the question got answered: "found the PS5, it's in the
+  basement", "sent it", "booked for 3pm", "call went well", a reply that answers the question.
+- A request made to several people ("can u guys send…") is done for {OWNER_NAME}'s task once {OWNER_NAME}
+  did their part (e.g. "sent you mine", "uploaded my list").
+- NOT done: agreeing or planning ("will do", "on it", "tonight"), partial progress, or unrelated
+  mentions of the same words. When unsure, leave it open.
+- evidence: the exact words. outcome: the result worth remembering later (where something is,
+  what was decided, the answer), written so it makes sense on its own.
+- A NEW item can resolve a task and also be logged as a new detection if it creates new work.
+
 When unsure whether a research/fact_check/curiosity moment is worth it, ask: would a 2-minute web search give the people talking something they'd want right now? If yes, log it.
 
 ## Fields
@@ -55,8 +67,9 @@ When unsure whether a research/fact_check/curiosity moment is worth it, ask: wou
 - agent_prompt: a self-contained instruction an agent could run with no other context. Empty string when action is none.
 - ai_can_help: fully (agent can finish it), partially (agent can prep or draft), no (needs the human, e.g. physically drop off a package).
 - confidence: your probability that {OWNER_NAME} would agree this deserved logging.
+- watch_keywords: 2-5 distinctive words or names that would show up when it gets done or discussed again.
 
-Return {{"detections": []}} when nothing in NEW qualifies. That is the most common correct answer."""
+Return {{"detections": [], "resolved": []}} when nothing in NEW qualifies. That is the most common correct answer."""
 
 
 ITEM_MAX_CHARS = 1500  # per message/segment in a prompt; long items are trimmed, not dropped
@@ -77,11 +90,17 @@ def build_user_prompt(
     context: list[dict],
     new: list[dict],
     already_logged: list[str],
+    open_tasks: list[dict] | None = None,
 ) -> str:
     lines = [f"CONVERSATION: {thread_name or 'unknown'} (source: {source})"]
     if already_logged:
         lines.append("\nALREADY LOGGED:")
         lines += [f"- {a}" for a in already_logged]
+    if open_tasks:
+        lines.append("\nOPEN TASKS (a NEW item may show one is done):")
+        for t in open_tasks:
+            where = "this conversation" if t.get("same_thread") else f"from {t.get('thread_name') or 'another conversation'}"
+            lines.append(f"[T{t['id']}] {redact(t['title'])} (owner: {t['owner']}; {where}; watch: {', '.join(t.get('watch') or [])})")
     if context:
         lines.append("\nCONTEXT:")
         lines += [f"[c] {_fmt_ts(e['ts'])} {e['speaker']}: {_clip(e['text'])}" for e in context]

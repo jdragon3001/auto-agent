@@ -20,6 +20,7 @@ def main(argv: list[str] | None = None) -> None:
     s.add_argument("--host", default="auto", help="auto = localhost + Tailscale IP only")
     s.add_argument("--port", type=int, default=8765)
     s.add_argument("--no-imessage", action="store_true")
+    s.add_argument("--no-context", action="store_true", help="don't run the context agent on detections")
     s.add_argument("--public-url", help="URL the phone uses; default: detected from `tailscale serve`")
     s.add_argument("--backfill-minutes", type=float, default=0, help="on first start, also read this much iMessage history")
 
@@ -45,6 +46,10 @@ def main(argv: list[str] | None = None) -> None:
     ph.add_argument("action", choices=["start", "stop", "status"])
     ph.add_argument("--device", default=None, help="devicectl device id (default: first paired iPhone)")
 
+    sub.add_parser("index", help="build/refresh the full-text history index (all iMessage history)")
+    pr = sub.add_parser("projects", help="show or (re)seed the project registry")
+    pr.add_argument("action", choices=["show", "seed"])
+
     sub.add_parser("stats")
     sub.add_parser("links", help="print the review UI and phone pairing links (contain the token)")
 
@@ -56,7 +61,7 @@ def main(argv: list[str] | None = None) -> None:
     if a.cmd == "serve":
         from autoagent.server import serve
 
-        serve(store, a.host, a.port, imessage=not a.no_imessage, backfill_minutes=a.backfill_minutes, public_url=a.public_url)
+        serve(store, a.host, a.port, imessage=not a.no_imessage, backfill_minutes=a.backfill_minutes, public_url=a.public_url, context=not a.no_context)
     elif a.cmd == "replay":
         if Path(a.db).expanduser() == DEFAULT_DB:
             ap.error("replay writes into --db; point it at a separate file (e.g. --db ~/.autoagent/replay/x.db) "
@@ -110,6 +115,22 @@ def main(argv: list[str] | None = None) -> None:
         r = subprocess.run(["xcrun", "devicectl", "device", "process", "launch", "--device", dev,
                             "--payload-url", link, "com.jdragon3001.autoagent"], capture_output=True, text=True)
         print("sent" if r.returncode == 0 else ("failed: phone locked?" if "Locked" in r.stdout + r.stderr else "failed"))
+    elif a.cmd == "index":
+        from autoagent.index import Index
+
+        ix = Index()
+        print("imessage:", ix.backfill_imessage(), "new; store:", ix.sync_from_store(store), "new")
+        print(json.dumps(ix.stats(), indent=2))
+    elif a.cmd == "projects":
+        from autoagent import projects as P
+        from autoagent.index import Index
+
+        if a.action == "seed":
+            if P.PROJECTS_FILE.exists():
+                ap.error(f"{P.PROJECTS_FILE} exists; move it aside first so your edits aren't overwritten")
+            P.save(P.seed(Index()))
+        for p in P.load():
+            print(f"- {p.name}: {p.description}")
     elif a.cmd == "stats":
         print(json.dumps(store.stats(), indent=2))
 

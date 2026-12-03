@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import secrets
 import subprocess
@@ -79,6 +80,11 @@ class DeviceStatusIn(BaseModel):
     status: dict
 
 
+class TaskUpdate(BaseModel):
+    status: Literal["done", "dismissed", "open"]
+    outcome: str | None = Field(default=None, max_length=2000)
+
+
 class LabelIn(BaseModel):
     verdict: Literal["correct", "wrong", "partly", "missed"]
     note: str | None = Field(default=None, max_length=2000)
@@ -127,6 +133,34 @@ def create_app(store: Store, token: str) -> FastAPI:
             raise HTTPException(404)
         return {"id": store.add_label(body.verdict, detection_id=det_id, note=body.note)}
 
+    @app.get("/api/tasks", dependencies=[Depends(auth)])
+    def tasks(status: Literal["open", "done", "dismissed"] | None = None, limit: int = Query(200, le=1000)):
+        return store.list_tasks(status, limit)
+
+    @app.post("/api/tasks/{task_id}", dependencies=[Depends(auth)])
+    def update_task(task_id: int, body: TaskUpdate):
+        if not store.query("select 1 from tasks where id=?", (task_id,)):
+            raise HTTPException(404)
+        if body.status == "open":
+            store.execute("update tasks set status='open', resolved_at=null, resolved_by=null where id=?", (task_id,))
+        else:
+            store.execute("update tasks set status=?, resolved_at=?, outcome=coalesce(?, outcome), resolved_by='user' where id=?",
+                          (body.status, time.time(), body.outcome, task_id))
+        return {"ok": True}
+
+    @app.get("/api/briefs/{det_id}", dependencies=[Depends(auth)])
+    def brief(det_id: int):
+        rows = store.query("select * from briefs where detection_id=?", (det_id,)) if _has_briefs() else []
+        if not rows:
+            raise HTTPException(404)
+        r = dict(rows[0])
+        r["data"] = json.loads(r["data"]) if r["data"] else None
+        r["meta"] = json.loads(r["meta"]) if r["meta"] else None
+        return r
+
+    def _has_briefs() -> bool:
+        return bool(store.query("select 1 from sqlite_master where name='briefs'"))
+
     @app.get("/api/events", dependencies=[Depends(auth)])
     def events(limit: int = Query(100, le=1000), source: str | None = None):
         sql = "select id, source, thread_name, speaker, text, ts, run_id from events"
@@ -141,7 +175,15 @@ def create_app(store: Store, token: str) -> FastAPI:
 
     @app.get("/api/stats", dependencies=[Depends(auth)])
     def stats():
-        return {**store.stats(), "health": HEALTH, "devices": store.devices()}
+        devices = store.devices()
+        health = dict(HEALTH)
+        for name, d in devices.items():
+            # A phone that should be listening but went quiet was likely suspended by iOS after an
+            # interruption (call, dictation). Heartbeats come every minute while it runs.
+            if d.get("wantListening") and d.get("seconds_ago", 0) > 300:
+                health[f"device:{name}"] = {"ok": False, "error": f"{name} silent for {d['seconds_ago'] // 60} min "
+                                            f"(last state: {d.get('state')})", "hint": "open autoagent on the phone to resume"}
+        return {**store.stats(), "health": health, "devices": devices}
 
     @app.get("/")
     def index():
@@ -260,13 +302,21 @@ def pairing_link(public_url: str, token: str) -> str:
 
 
 def serve(store: Store, host: str, port: int, imessage: bool = True, backfill_minutes: float = 0,
-          public_url: str | None = None) -> None:
+          public_url: str | None = None, context: bool = True) -> None:
     token = load_token()
     app = create_app(store, token)
     threads = []
     if imessage:
         threads.append(IMessageWatcher(store, backfill_minutes=backfill_minutes))
     threads.append(WorkerLoop(LiveWorker(store, Classifier(store))))
+    if context:
+        from autoagent.context import FALLBACK_MODEL, ContextRunner, ContextWorker
+        from autoagent.index import Index
+
+        ix = Index()
+        cw = ContextWorker(store, ContextRunner(), ix, fallback=ContextRunner(model=FALLBACK_MODEL))
+        HEALTH["context"] = {"ok": True, "model": cw.runner.model}
+        threads.append(cw)
     for t in threads:
         t.start()
 
