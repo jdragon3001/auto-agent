@@ -7,6 +7,7 @@ let package = Package(
     products: [
         .executable(name: "aa-listen", targets: ["aa-listen"]),
         .executable(name: "aa-typed", targets: ["aa-typed"]),
+        .executable(name: "aa-calls", targets: ["aa-calls"]),
     ],
     targets: [
         .target(name: "TranscriptionKit"),
@@ -14,6 +15,9 @@ let package = Package(
         .target(name: "TypedCore"),
         .executableTarget(name: "aa-typed", dependencies: ["TypedCore"]),
         .testTarget(name: "TypedCoreTests", dependencies: ["TypedCore"]),
+        .target(name: "CallCore"),
+        .executableTarget(name: "aa-calls", dependencies: ["CallCore", "TranscriptionKit"]),
+        .testTarget(name: "CallCoreTests", dependencies: ["CallCore"]),
     ],
     swiftLanguageModes: [.v5]
 )

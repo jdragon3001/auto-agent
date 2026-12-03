@@ -23,7 +23,12 @@ SYSTEM_PROMPT = f"""You watch {OWNER_NAME}'s conversations (texts, chats, emails
 ## Input
 - CONTEXT items were already evaluated. Use them only to understand the NEW items. Never report a detection on a CONTEXT item.
 - NEW items are numbered [1], [2], ... Report detections only on NEW items, using that number as event_ref.
-- "me" is {OWNER_NAME}. Other speakers are named.
+- "me" is {OWNER_NAME}. Other speakers are named. In call transcripts, "me" is {OWNER_NAME}'s microphone and
+  "others" is everyone else on the call: a request from "others" to {OWNER_NAME} is something {OWNER_NAME} owes
+  (request_to_other, owner "me"). "mic" means a room microphone that may be {OWNER_NAME} or people nearby.
+- The same moment can reach you twice (the phone and the Mac both heard it). ALREADY LOGGED includes
+  what was just logged from other microphones; don't log it again.
+- Dates: NOW gives today's weekday and date. Resolve "Friday", "tomorrow" etc. from it.
 - ALREADY LOGGED lists intents recorded earlier in this conversation. Do not log the same intent again unless it has materially changed.
 - Speech transcripts contain recognition errors and no punctuation; read for meaning.
 
@@ -81,7 +86,7 @@ def _clip(text: str) -> str:
 
 
 def _fmt_ts(ts: float) -> str:
-    return datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M")
+    return datetime.fromtimestamp(ts).strftime("%a %Y-%m-%d %H:%M")
 
 
 def build_user_prompt(
@@ -92,7 +97,9 @@ def build_user_prompt(
     already_logged: list[str],
     open_tasks: list[dict] | None = None,
 ) -> str:
-    lines = [f"CONVERSATION: {thread_name or 'unknown'} (source: {source})"]
+    now_ts = new[-1]["ts"] if new else datetime.now().timestamp()
+    lines = [f"NOW: {datetime.fromtimestamp(now_ts).strftime('%A %Y-%m-%d %H:%M')}",
+             f"CONVERSATION: {thread_name or 'unknown'} (source: {source})"]
     if already_logged:
         lines.append("\nALREADY LOGGED:")
         lines += [f"- {a}" for a in already_logged]

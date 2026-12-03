@@ -53,6 +53,14 @@ class Classifier:
         created_at = now if now is not None else time.time()
         prior = self.store.recent_detections(thread_id, created_at - 24 * 3600, created_at)
         already = [json.loads(d["data"])["interpreted_intent"] for d in prior][-15:]
+        if thread_id.split(":", 1)[0] in SPEECH_SOURCES:
+            # phone + Mac + call capture can hear the same moment: show what other mics just logged
+            others = self.store.query(
+                """select d.data from detections d join events e on e.id=d.event_id
+                   where e.source in ('phone_mic','mac_mic','call_transcript') and d.thread_id != ?
+                     and d.created_at >= ? and d.created_at <= ? order by d.id""",
+                (thread_id, created_at - 900, created_at))
+            already += [f"(from another microphone) {json.loads(r['data'])['interpreted_intent']}" for r in others][-8:]
         candidates = self.store.open_tasks_for(thread_id, [r["text"] for r in new_rows],
                                                [r["speaker"] for r in new_rows], created_at)
         open_tasks = [{"id": t["id"], "title": t["title"], "owner": t["owner"], "thread_name": t["thread_name"],
