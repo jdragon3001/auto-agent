@@ -74,6 +74,11 @@ class IngestBatch(BaseModel):
     device: str | None = Field(default=None, max_length=100)
 
 
+class DeviceStatusIn(BaseModel):
+    device: str = Field(min_length=1, max_length=100)
+    status: dict
+
+
 class LabelIn(BaseModel):
     verdict: Literal["correct", "wrong", "partly", "missed"]
     note: str | None = Field(default=None, max_length=2000)
@@ -106,6 +111,12 @@ def create_app(store: Store, token: str) -> FastAPI:
         new = store.add_events([e for e in events if e.text])
         return {"accepted": len(events), "new": new}
 
+    @app.post("/api/device_status", dependencies=[Depends(auth)])
+    def device_status(body: DeviceStatusIn):
+        allowed = {k: body.status[k] for k in list(body.status)[:30] if isinstance(k, str) and len(k) <= 40}
+        store.set_device_status(body.device, allowed)
+        return {"ok": True}
+
     @app.get("/api/detections", dependencies=[Depends(auth)])
     def detections(limit: int = Query(200, le=2000), min_conf: float = 0.0):
         return store.list_detections(limit, min_conf)
@@ -130,7 +141,7 @@ def create_app(store: Store, token: str) -> FastAPI:
 
     @app.get("/api/stats", dependencies=[Depends(auth)])
     def stats():
-        return {**store.stats(), "health": HEALTH}
+        return {**store.stats(), "health": HEALTH, "devices": store.devices()}
 
     @app.get("/")
     def index():

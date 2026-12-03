@@ -244,3 +244,12 @@ def test_prompt_trims_huge_items():
 
     p = build_user_prompt("t", "imessage", [], [{"ts": 0, "speaker": "a", "text": "x" * 50_000}], [])
     assert len(p) < ITEM_MAX_CHARS + 500
+
+
+def test_device_status_roundtrip(client):
+    c, s = client
+    h = {"Authorization": "Bearer tok"}
+    assert c.post("/api/device_status", json={"device": "iphone", "status": {"state": "listening", "segments": 3}}).status_code == 401
+    assert c.post("/api/device_status", json={"device": "iphone", "status": {"state": "listening", "segments": 3}}, headers=h).status_code == 200
+    d = c.get("/api/stats", headers=h).json()["devices"]["iphone"]
+    assert d["state"] == "listening" and d["segments"] == 3 and d["seconds_ago"] <= 1

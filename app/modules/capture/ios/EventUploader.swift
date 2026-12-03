@@ -25,6 +25,7 @@ final class EventUploader: @unchecked Sendable {
     private var token: String = ""
     private var device: String = "iphone"
     var onStatus: (@Sendable (_ queued: Int, _ sent: Int, _ lastError: String?) -> Void)?
+    var onTick: (@Sendable () -> Void)?
     private var sentTotal = 0
     private var lastError: String?
 
@@ -68,12 +69,26 @@ final class EventUploader: @unchecked Sendable {
         guard timer == nil else { return }
         let t = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
         t.schedule(deadline: .now() + 5, repeating: 15)
-        t.setEventHandler { [weak self] in self?.flush() }
+        t.setEventHandler { [weak self] in self?.flush(); self?.onTick?() }
         t.resume()
         timer = t
     }
 
     func stopTimer() { timer?.cancel(); timer = nil }
+
+    /// Fire-and-forget device status report so the hub can tell when the phone stopped listening.
+    func postStatus(_ status: [String: Any]) {
+        let (url0, tok, dev) = lock.withLock { (hubURL, token, device) }
+        guard !url0.isEmpty, !tok.isEmpty,
+              let url = URL(string: url0.trimmingCharacters(in: CharacterSet(charactersIn: "/")) + "/api/device_status"),
+              let body = try? JSONSerialization.data(withJSONObject: ["device": dev, "status": status]) else { return }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("Bearer \(tok)", forHTTPHeaderField: "Authorization")
+        req.httpBody = body
+        session.dataTask(with: req) { _, _, _ in }.resume()
+    }
 
     func flushSoon() {
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2) { [weak self] in self?.flush() }

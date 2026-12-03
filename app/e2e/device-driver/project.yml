@@ -1,0 +1,29 @@
+name: AADriver
+options:
+  bundleIdPrefix: com.jdragon3001
+  deploymentTarget:
+    iOS: "26.0"
+settings:
+  base:
+    DEVELOPMENT_TEAM: YOUR_TEAM_ID
+    CODE_SIGN_STYLE: Automatic
+    SWIFT_VERSION: "5.0"
+targets:
+  AADriverHost:
+    type: application
+    platform: iOS
+    sources: [Host]
+    info:
+      path: Host/Info.plist
+      properties:
+        UILaunchScreen: {}
+  AADriverUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources: [UITests]
+    dependencies:
+      - target: AADriverHost
+    settings:
+      base:
+        TEST_TARGET_NAME: AADriverHost
+        GENERATE_INFOPLIST_FILE: YES

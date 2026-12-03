@@ -41,6 +41,10 @@ def main(argv: list[str] | None = None) -> None:
     rs.add_argument("--system-file", help="system prompt file to test (default: current prompt)")
     rs.add_argument("--parallel", type=int, default=8)
 
+    ph = sub.add_parser("phone", help="control/inspect the paired iPhone over USB/Wi-Fi (needs it unlocked for start/stop)")
+    ph.add_argument("action", choices=["start", "stop", "status"])
+    ph.add_argument("--device", default=None, help="devicectl device id (default: first paired iPhone)")
+
     sub.add_parser("stats")
     sub.add_parser("links", help="print the review UI and phone pairing links (contain the token)")
 
@@ -86,6 +90,26 @@ def main(argv: list[str] | None = None) -> None:
         from autoagent.server import LINKS_FILE
 
         print(LINKS_FILE.read_text() if LINKS_FILE.exists() else "start `autoagent serve` first")
+    elif a.cmd == "phone":
+        import subprocess
+        import time as _t
+
+        if a.action == "status":
+            print(json.dumps(store.devices(), indent=2))
+            return
+        from autoagent.server import load_token
+
+        dev = a.device
+        if not dev:
+            out = subprocess.run(["xcrun", "devicectl", "list", "devices"], capture_output=True, text=True).stdout
+            ids = [w for ln in out.splitlines() if "iPhone" in ln for w in ln.split() if len(w) == 36 and w.count("-") == 4]
+            if not ids:
+                ap.error("no paired iPhone found (xcrun devicectl list devices)")
+            dev = ids[0]
+        link = f"autoagent://control?action={a.action}&token={load_token()}&n={int(_t.time() * 1000)}"
+        r = subprocess.run(["xcrun", "devicectl", "device", "process", "launch", "--device", dev,
+                            "--payload-url", link, "com.jdragon3001.autoagent"], capture_output=True, text=True)
+        print("sent" if r.returncode == 0 else ("failed: phone locked?" if "Locked" in r.stdout + r.stderr else "failed"))
     elif a.cmd == "stats":
         print(json.dumps(store.stats(), indent=2))
 

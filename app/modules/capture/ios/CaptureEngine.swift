@@ -23,6 +23,8 @@ final class CaptureEngine: @unchecked Sendable {
     private var segmentCount = 0
     private var restartTimes: [Date] = []
     private var opChain: Task<Void, Never>?
+    private var lastHeartbeat = Date.distantPast
+    private var inBackground = false  // tracked from lifecycle notifications; never query UIKit off-main
     let uploader = EventUploader()
 
     var onSegment: (@Sendable (String, Double) -> Void)?
@@ -34,7 +36,9 @@ final class CaptureEngine: @unchecked Sendable {
         nc.addObserver(self, selector: #selector(handleRouteChange(_:)), name: AVAudioSession.routeChangeNotification, object: nil)
         nc.addObserver(self, selector: #selector(handleMediaReset(_:)), name: AVAudioSession.mediaServicesWereResetNotification, object: nil)
         nc.addObserver(self, selector: #selector(handleForeground), name: UIApplication.willEnterForegroundNotification, object: nil)
+        nc.addObserver(self, selector: #selector(handleBackground), name: UIApplication.didEnterBackgroundNotification, object: nil)
         uploader.onStatus = { [weak self] _, _, _ in self?.emitStatus() }
+        uploader.onTick = { [weak self] in self?.heartbeat(force: false) }
         loadConfig()
     }
 
@@ -228,7 +232,13 @@ final class CaptureEngine: @unchecked Sendable {
 
     @objc private func handleMediaReset(_ note: Notification) { restartIfWanted(reason: "media services reset") }
 
+    @objc private func handleBackground() {
+        lock.withLock { inBackground = true }
+        heartbeat(force: true)
+    }
+
     @objc private func handleForeground() {
+        lock.withLock { inBackground = false }
         if state == .interrupted || state == .error { restartIfWanted(reason: "foreground") }
         uploader.flushSoon()
     }
@@ -244,8 +254,27 @@ final class CaptureEngine: @unchecked Sendable {
     // MARK: status
 
     private func setState(_ s: State, error: String?) {
-        lock.withLock { _state = s; _lastError = error }
+        let changed = lock.withLock { () -> Bool in
+            let c = _state != s || _lastError != error
+            _state = s; _lastError = error
+            return c
+        }
         emitStatus()
+        if changed { heartbeat(force: true) }
+    }
+
+    /// Report status to the hub at most once a minute, or immediately on a state change.
+    func heartbeat(force: Bool) {
+        let due = lock.withLock { () -> Bool in
+            guard force || Date().timeIntervalSince(lastHeartbeat) >= 60 else { return false }
+            lastHeartbeat = Date()
+            return true
+        }
+        guard due else { return }
+        var st = status()
+        st.removeValue(forKey: "hubURL")
+        st["app_state"] = lock.withLock { inBackground } ? "background" : "foreground"
+        uploader.postStatus(st.mapValues { $0 is NSNull ? "" : $0 })
     }
 
     func status() -> [String: Any] {

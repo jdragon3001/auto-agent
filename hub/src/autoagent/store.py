@@ -69,6 +69,12 @@ create table if not exists labels (
     created_at real not null
 );
 
+create table if not exists devices (
+    device text primary key,
+    status text not null,            -- JSON reported by the device (state, segments, queue, errors)
+    updated_at real not null
+);
+
 create table if not exists cursors (
     source text primary key,
     value text not null,
@@ -256,6 +262,20 @@ class Store:
                 "tools_needed": dict(sorted(tools.items(), key=lambda kv: -kv[1])),
                 "labels": {r[0]: r[1] for r in self.conn.execute("select verdict, count(*) from labels group by verdict")},
             }
+
+    # ---- devices -------------------------------------------------------
+    def set_device_status(self, device: str, status: dict) -> None:
+        with self._lock, self.conn:
+            self.conn.execute(
+                "insert into devices (device, status, updated_at) values (?,?,?) "
+                "on conflict(device) do update set status=excluded.status, updated_at=excluded.updated_at",
+                (device, json.dumps(status), time.time()),
+            )
+
+    def devices(self) -> dict:
+        rows = self.query("select device, status, updated_at from devices")
+        return {r["device"]: {**json.loads(r["status"]), "updated_at": r["updated_at"],
+                              "seconds_ago": round(time.time() - r["updated_at"])} for r in rows}
 
     # ---- cursors -------------------------------------------------------
     def get_cursor(self, source: str) -> str | None:
