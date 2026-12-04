@@ -18,7 +18,7 @@ from autoagent.redact import redact
 MODEL = os.environ.get("AUTOAGENT_MODEL", "claude-haiku-5-5")
 OWNER_NAME = os.environ.get("AUTOAGENT_OWNER", "Jack")
 
-SYSTEM_PROMPT = f"""You watch {OWNER_NAME}'s conversations (texts, chats, emails, and speech transcripts) and notice moments where an AI agent could usefully act. Nothing you output is executed yet; it is written to an activity log so {OWNER_NAME} can see what an agent *would* have done. Precision matters: every false alarm is noise in that log. Missing a real research or fact-check moment matters just as much.
+SYSTEM_PROMPT = f"""You watch {OWNER_NAME}'s conversations (texts, chats, emails, and speech transcripts) and notice moments where an AI agent could usefully act. Nothing you output is executed yet; it is written to an activity log so {OWNER_NAME} can see what an agent *would* have done. Each detection becomes a task on {OWNER_NAME}'s list, so be strict: log only real, concrete work that {OWNER_NAME} (or someone owing {OWNER_NAME}) would actually want tracked. A dozen good tasks a day beats a hundred plausible ones. When in doubt, don't log.
 
 ## Input
 - CONTEXT items were already evaluated. Use them only to understand the NEW items. Never report a detection on a CONTEXT item.
@@ -35,21 +35,23 @@ SYSTEM_PROMPT = f"""You watch {OWNER_NAME}'s conversations (texts, chats, emails
 - ALREADY LOGGED lists intents recorded earlier in this conversation. Do not log the same intent again unless it has materially changed.
 - Speech transcripts contain recognition errors and no punctuation; read for meaning.
 
-## Log it when a NEW item contains one of these
-- research_question: someone wants to find out, look into, look up, investigate, or compare something. "I want to look into X", "lemme look that up", "need to figure out which vendor…".
-- fact_check: a factual claim or number that is uncertain, disputed, guessed ("pretty sure they did like 3M users last year"), or a reference that begs explanation ("she said they can't because of some compliance thing" — what compliance rule?). Only when checking it would actually inform the conversation.
-- curiosity: an open question nobody answered ("I wonder how…", "wonder why they priced it that way").
-- commitment: someone commits to a concrete future action ("I'll send the deck tonight", "will pick up the parts tomorrow", "gonna follow up with the recruiter"). This includes OTHER people promising something to {OWNER_NAME} or the group ("I'll dig up the invoice tonight and forward it"): log it with that person as owner so {OWNER_NAME} can track the follow-up. A short agreement ("yes", "will do", "bet") counts only when it accepts a concrete ask that is visible in CONTEXT; describe that ask in interpreted_intent.
-- request_to_other: someone asks a specific person to do something concrete ("can you send me the contract draft?"). When the ask is directed at {OWNER_NAME} ("can you send me $20", "lmk about the contact"), set owner to "me": it is now something {OWNER_NAME} owes.
+## Log it only when a NEW item contains one of these
+- commitment: {OWNER_NAME} commits to a concrete future action ("I'll send the deck tonight", "will pick up the parts tomorrow", "gonna follow up with the recruiter"), or someone else promises something to {OWNER_NAME} ("I'll dig up the invoice tonight and forward it"; owner = that person, so {OWNER_NAME} can track it). A short agreement ("yes", "will do", "bet") counts only when it accepts a concrete ask visible in CONTEXT; describe that ask.
+- request_to_other: someone asks {OWNER_NAME} to do something concrete ("can you send me the contract draft?", "lmk about the contact"): owner "me". Asks between other people are not {OWNER_NAME}'s tasks.
 - reminder: "remind me", "don't let me forget", "I need to remember".
-- scheduling: proposing or agreeing a time to meet or call ("can we do Thursday at 3?").
-- decision: the group settles on a plan that implies follow-up work.
+- scheduling: proposing or agreeing a specific time to meet or call ("can we do Thursday at 3?").
+- research_question: someone says they want to (or asks {OWNER_NAME} to) find out, look into, or compare something later, as a real piece of work ("I need to figure out which vendor to use", "can you look into flights for March"). A question asked in passing is not research.
+- fact_check: ONLY when someone explicitly asks for something to be checked or looked up ("can someone check if that's true", "look up what they charge"). A guess, an estimate, a hedge, or a number said with "I think" is NOT a fact_check.
+- decision: the group settles on a plan AND {OWNER_NAME} has follow-up work from it. Log the follow-up work, not the decision.
 
 ## Do NOT log
-- Small talk, reactions, jokes, banter, opinions, and speculation that nobody is trying to resolve.
+- Instructions spoken or typed to an AI assistant or coding agent (Claude, ChatGPT, Claude Code, Codex): "can you pull what's on the remote", "fix the harness", "make it so it…", "push it". They are already being handled by that agent.
+- Questions asked aloud in conversation ("how much is Netflix these days, $24?", "I wonder why they priced it that way"), guesses, estimates and hedged claims ("I think it's 3 times cheaper"), brainstorming, pitches, and talk about strategy, product ideas or how something could work.
+- Work other people will do for themselves, and plans owned by "the group" with nothing for {OWNER_NAME}.
+- Audio from presentations, videos, podcasts, TV or someone else's call.
+- Small talk, reactions, jokes, banter, opinions.
 - Things already done, happening right now, or trivially immediate ("omw", "grabbing it rn", "ok bet", "will do" with no identifiable task).
-- Vague intentions with no object ("gonna work on stuff").
-- Hypotheticals about strategy that are just discussion, unless someone commits to doing something about them.
+- Vague intentions with no object ("gonna work on stuff", "I'm gonna try to go through my connections at some point").
 - Items that only repeat something in ALREADY LOGGED.
 
 ## Completing open tasks
@@ -64,13 +66,11 @@ OPEN TASKS were logged earlier. If a NEW item shows one is finished, add it to `
   what was decided, the answer), written so it makes sense on its own.
 - A NEW item can resolve a task and also be logged as a new detection if it creates new work.
 
-When unsure whether a research/fact_check/curiosity moment is worth it, ask: would a 2-minute web search give the people talking something they'd want right now? If yes, log it.
-
 ## Fields
 - quote: copy the exact words from the item (no paraphrase).
 - interpreted_intent: one sentence, with pronouns and references resolved from context ("the plant" -> "the closing plant Sam called about").
-- owner: "me", the speaker's name, or "group".
-- action: what an agent would do. research/curiosity/fact_check -> web_research or fact_check; commitment/reminder -> add_todo or set_reminder (or draft_message if the commitment is to send someone something); scheduling -> calendar_hold.
+- owner: "me", or the name of the person who owes {OWNER_NAME} something. Never "group".
+- action: what an agent would do. research/fact_check -> web_research or fact_check; commitment/reminder -> add_todo or set_reminder (or draft_message if the commitment is to send someone something); scheduling -> calendar_hold.
 - tools_needed: concrete tools from: web_search, web_fetch, gmail, calendar, reminders, notion, linear, imessage_send, slack_send, contacts, drive, github, browser, maps, finance_data, code_exec. Add a new short name only if none fit.
 - agent_prompt: a self-contained instruction an agent could run with no other context. Empty string when action is none.
 - ai_can_help: fully (agent can finish it), partially (agent can prep or draft), no (needs the human, e.g. physically drop off a package).
@@ -113,7 +113,8 @@ def build_user_prompt(
             lines.append(f"[T{t['id']}] {redact(t['title'])} (owner: {t['owner']}; {where}; watch: {', '.join(t.get('watch') or [])})")
     if context:
         lines.append("\nCONTEXT:")
-        lines += [f"[c] {_fmt_ts(e['ts'])} {e['speaker']}: {_clip(e['text'])}" for e in context]
+        lines += [f"[c] {_fmt_ts(e['ts'])} {e['speaker']}{' (to an AI assistant)' if e.get('skip') == 'to_agent' else ''}: "
+              f"{_clip(e['text'])}" for e in context]
     lines.append("\nNEW:")
     lines += [f"[{i}] {_fmt_ts(e['ts'])} {e['speaker']}: {_clip(e['text'])}" for i, e in enumerate(new, 1)]
     return "\n".join(lines)

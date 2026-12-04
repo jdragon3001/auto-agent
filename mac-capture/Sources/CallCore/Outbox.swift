@@ -6,10 +6,12 @@ public final class Outbox: @unchecked Sendable {
     public struct Item: Codable, Equatable, Sendable {
         public let source: String, external_id: String, thread_id: String, thread_name: String
         public let speaker: String, text: String, ts: Double
+        public let meta: [String: String]?
         public init(source: String, external_id: String, thread_id: String, thread_name: String,
-                    speaker: String, text: String, ts: Double) {
+                    speaker: String, text: String, ts: Double, meta: [String: String]? = nil) {
             self.source = source; self.external_id = external_id; self.thread_id = thread_id
             self.thread_name = thread_name; self.speaker = speaker; self.text = text; self.ts = ts
+            self.meta = meta
         }
     }
 

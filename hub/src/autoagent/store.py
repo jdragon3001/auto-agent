@@ -13,6 +13,7 @@ from autoagent import room
 from autoagent.models import Detection, Event
 
 DEFAULT_DB = Path.home() / ".autoagent" / "autoagent.db"
+TASK_MIN_CONFIDENCE = 0.6  # detections below this stay in the activity log but don't become tasks
 MAX_ATTEMPTS = 3  # after this many failed classifier runs, an event is given up on (no infinite paid retries)
 
 SCHEMA = """
@@ -124,6 +125,8 @@ class Store:
             self.conn.execute("alter table events add column attempts integer not null default 0")
         if "dup_of" not in cols:  # set when another microphone already delivered the same words
             self.conn.execute("alter table events add column dup_of integer")
+        if "skip" not in cols:  # kept for context and search, never classified (e.g. 'to_agent': dictated to an AI)
+            self.conn.execute("alter table events add column skip text")
         with self.conn:  # detections from before tasks existed become open tasks once
             self.conn.execute(
                 """insert or ignore into tasks (detection_id, thread_id, thread_name, title, owner, intent_type, watch,
@@ -157,10 +160,10 @@ class Store:
             for e in events:
                 cur = self.conn.execute(
                     """insert or ignore into events
-                       (source, external_id, thread_id, thread_name, speaker, text, ts, meta, received_at)
-                       values (?,?,?,?,?,?,?,?,?)""",
+                       (source, external_id, thread_id, thread_name, speaker, text, ts, meta, received_at, skip)
+                       values (?,?,?,?,?,?,?,?,?,?)""",
                     (e.source, e.external_id, e.thread_id, e.thread_name, e.speaker, e.text, e.ts,
-                     json.dumps(e.meta), now),
+                     json.dumps(e.meta), now, "to_agent" if e.meta.get("to_agent") in (True, "true", "1") else None),
                 )
                 if cur.rowcount:
                     n += 1
@@ -192,13 +195,13 @@ class Store:
         with self._lock:
             return self.conn.execute(
                 """select thread_id, count(*) n, max(ts) last_ts, max(received_at) last_received
-                   from events where run_id is null and dup_of is null group by thread_id"""
+                   from events where run_id is null and dup_of is null and skip is null group by thread_id"""
             ).fetchall()
 
     def pending_events(self, thread_id: str, limit: int) -> list[sqlite3.Row]:
         with self._lock:
             return self.conn.execute(
-                "select * from events where thread_id=? and run_id is null and dup_of is null order by ts, id limit ?",
+                "select * from events where thread_id=? and run_id is null and dup_of is null and skip is null order by ts, id limit ?",
                 (thread_id, limit),
             ).fetchall()
 
@@ -261,7 +264,7 @@ class Store:
                        values (?,?,?,?,?,?,?,?)""",
                     (run_id, eid, thread, now, d.intent_type, d.action, d.confidence, d.model_dump_json()),
                 )
-                if d.action != "none":
+                if d.action != "none" and d.owner.lower() != "group" and d.confidence >= TASK_MIN_CONFIDENCE:
                     ev = self.conn.execute("select thread_name, speaker from events where id=?", (eid,)).fetchone()
                     self.conn.execute(
                         """insert or ignore into tasks (detection_id, thread_id, thread_name, title, owner, intent_type,

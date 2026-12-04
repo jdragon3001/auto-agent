@@ -200,6 +200,7 @@ func builtInMic() -> AudioDeviceID? {
 
 final class RoomMic: @unchecked Sendable {
     private let lock = NSLock()
+    private var voice = AgentVoiceLog()
     private var _route: MicRoute = .off
     private var engine: AVAudioEngine?
     private var transcriber: LiveTranscriber?
@@ -243,25 +244,32 @@ final class RoomMic: @unchecked Sendable {
         await t?.stop()
     }
 
+    /// Whether a dictation tool or AI voice app is using the mic right now (sampled every second).
+    func sampleAgentVoice(_ active: Bool) { lock.withLock { voice.sample(active: active, at: Date()) } }
+
     /// Restart at most every 10 s (device changes, sleep/wake and analyzer crashes stop the engine).
     var mayRestart: Bool { lock.withLock { Date().timeIntervalSince(lastStart) > 10 } }
 
     private func deliver(_ seg: TranscriptSegment) {
         let ms = Int(seg.startedAt.timeIntervalSince1970 * 1000)
+        // Said while dictating to an AI (Vowen, Claude, ChatGPT...): keep as context, the hub makes no tasks from it.
+        let toAgent = lock.withLock { voice.covers(start: seg.startedAt, end: seg.endedAt) }
+        let meta: [String: String]? = toAgent ? ["to_agent": "true"] : nil
+        let tag = toAgent ? " [to AI]" : ""
         switch route {
         case .room:
             let day = { let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd"; return f.string(from: seg.startedAt) }()
             outbox.add(.init(source: "mac_mic", external_id: "\(host)-room-\(ms)", thread_id: "mac:\(day)",
                              thread_name: "Mac microphone", speaker: "mic", text: seg.text,
-                             ts: seg.startedAt.timeIntervalSince1970))
-            log("room: \(seg.text)")
+                             ts: seg.startedAt.timeIntervalSince1970, meta: meta))
+            log("room\(tag): \(seg.text)")
         case .phoneCall(let since):
             let f = DateFormatter(); f.dateFormat = "MMM d h:mm a"
             let tid = "call_transcript:\(host)-iphone-\(Int(since))"
             outbox.add(.init(source: "call_transcript", external_id: "\(tid)-mic-\(ms)", thread_id: tid,
                              thread_name: "Phone call on iPhone \(f.string(from: Date(timeIntervalSince1970: since))) (Mac mic)",
-                             speaker: "mic", text: seg.text, ts: seg.startedAt.timeIntervalSince1970))
-            log("iPhone call (Mac mic): \(seg.text)")
+                             speaker: "mic", text: seg.text, ts: seg.startedAt.timeIntervalSince1970, meta: meta))
+            log("iPhone call (Mac mic)\(tag): \(seg.text)")
         case .muted, .off:
             return
         }
@@ -312,7 +320,9 @@ var micRunning = false
 var phoneCallSince: Double? = nil
 var tick = 0
 while true {
-    let users = micUsers()
+    let all = micUsers()
+    let users = all.filter { !isAgentVoice($0) }  // dictation / AI voice is never a call
+    roomMic.sampleAgentVoice(all.count != users.count)
     if let ev = detector.sample(users, at: Date()) {
         switch ev {
         case .started(let apps):

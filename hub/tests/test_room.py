@@ -121,3 +121,27 @@ def test_phone_call_signal(tmp_path):
     assert c.get("/api/signals", headers=h).json() == {"phone_call": None}
     # a phone that went silent mid-call stops counting after a few hours
     assert phone_call({"p": {"on_call": True, "call_started": now - 4 * 3600, "updated_at": now}}) is None
+
+
+def test_words_said_to_an_ai_are_context_not_tasks(tmp_path):
+    s = Store(tmp_path / "a.db")
+    told = mic(1, "mac_mic", "Can you pull exactly what's on the remote", T0)
+    told.meta = {"to_agent": "true"}
+    s.add_events([told, mic(2, "mac_mic", "I'll call the landlord tomorrow about the lease", T0 + 60)])
+    assert [r["text"] for r in s.pending_events(TID, 20)] == ["I'll call the landlord tomorrow about the lease"]
+    assert [r["skip"] for r in s.context_events(TID, T0 + 30, T0 - 30, 10)] == ["to_agent"]  # still context
+    # the phone's copy of the dictation is withdrawn too, not classified
+    s.add_events([mic(3, "phone_mic", "can you pull exactly what's on the remote", T0 + 1)])
+    assert len(s.pending_events(TID, 20)) == 1
+
+
+def test_only_owned_confident_detections_become_tasks(tmp_path):
+    from test_tasks import det
+    s = Store(tmp_path / "a.db")
+    s.add_events([mic(1, "mac_mic", "a", T0), mic(2, "mac_mic", "b", T0 + 60), mic(3, "mac_mic", "c", T0 + 120)])
+    group, weak, mine = det(1), det(2), det(3)
+    group.owner, weak.confidence = "group", 0.4
+    c = Classifier(s, Scripted(WindowResult(detections=[group, weak, mine])))
+    c.classify_window(TID, s.pending_events(TID, 20), now=T0 + 200)
+    assert len(s.query("select * from detections")) == 3   # all still in the activity log
+    assert len(s.list_tasks()) == 1
