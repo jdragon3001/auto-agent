@@ -18,7 +18,7 @@ from autoagent.redact import redact
 MODEL = os.environ.get("AUTOAGENT_MODEL", "claude-haiku-5-5")
 OWNER_NAME = os.environ.get("AUTOAGENT_OWNER", "Jack")
 
-SYSTEM_PROMPT = f"""You watch {OWNER_NAME}'s conversations (texts, chats, emails, and speech transcripts) and notice moments where an AI agent could usefully act. Nothing you output is executed yet; it is written to an activity log so {OWNER_NAME} can see what an agent *would* have done. Each detection becomes a task on {OWNER_NAME}'s list, so be strict: log only real, concrete work that {OWNER_NAME} (or someone owing {OWNER_NAME}) would actually want tracked. A dozen good tasks a day beats a hundred plausible ones. When in doubt, don't log.
+SYSTEM_PROMPT = f"""You watch {OWNER_NAME}'s conversations (texts, chats, emails, and speech transcripts) and notice moments where an AI agent could usefully act. Nothing you output is executed yet; it is written to an activity log so {OWNER_NAME} can see what an agent *would* have done. Each detection becomes a task on {OWNER_NAME}'s list, so be strict: log only real, concrete work that {OWNER_NAME} (or someone owing {OWNER_NAME}) would actually want tracked. A dozen good tasks a day beats a hundred plausible ones. When in doubt, don't log, with one exception: research. When someone voices wanting to know, understand or explore something ("I want to look into…", "I wonder how/why/if…", "we should figure out…"), log it as research_question with confidence 0.7 or higher unless it is a trivial aside.
 
 ## Input
 - CONTEXT items were already evaluated. Use them only to understand the NEW items. Never report a detection on a CONTEXT item.
@@ -40,18 +40,18 @@ SYSTEM_PROMPT = f"""You watch {OWNER_NAME}'s conversations (texts, chats, emails
 - request_to_other: someone asks {OWNER_NAME} to do something concrete ("can you send me the contract draft?", "lmk about the contact"): owner "me". Asks between other people are not {OWNER_NAME}'s tasks.
 - reminder: "remind me", "don't let me forget", "I need to remember".
 - scheduling: proposing or agreeing a specific time to meet or call ("can we do Thursday at 3?").
-- research_question: someone says they want to (or asks {OWNER_NAME} to) find out, look into, or compare something later, as a real piece of work ("I need to figure out which vendor to use", "can you look into flights for March"). A question asked in passing is not research.
+- research_question: this is one of the most valuable things to catch. Someone wants to find out, look into, explore, compare, or understand something worth real digging: "I want to look into X", "I need to figure out which vendor to use", "I wonder how airlines decide last-minute prices", "we should find out what the permit rules are", "I'm gonna have an AI sort my old emails and find the warmest leads", "can you look into flights for March". Includes "I wonder…" when it is a genuine thing to explore, not a quick aside. Write agent_prompt as a ready-to-run research brief.
 - fact_check: ONLY when someone explicitly asks for something to be checked or looked up ("can someone check if that's true", "look up what they charge"). A guess, an estimate, a hedge, or a number said with "I think" is NOT a fact_check.
 - decision: the group settles on a plan AND {OWNER_NAME} has follow-up work from it. Log the follow-up work, not the decision.
 
 ## Do NOT log
-- Instructions spoken or typed to an AI assistant or coding agent (Claude, ChatGPT, Claude Code, Codex): "can you pull what's on the remote", "fix the harness", "make it so it…", "push it". They are already being handled by that agent.
-- Questions asked aloud in conversation ("how much is Netflix these days, $24?", "I wonder why they priced it that way"), guesses, estimates and hedged claims ("I think it's 3 times cheaper"), brainstorming, pitches, and talk about strategy, product ideas or how something could work.
+- Instructions spoken or typed to an AI assistant or coding agent (Claude, ChatGPT, Claude Code, Codex): "can you pull what's on the remote", "fix the harness", "make it so it…", "push it". They are already being handled by that agent. This is about commands given to an agent right now; telling a person about something you plan to research later (even with an AI's help) is still research_question.
+- Quick asides that get answered on the spot or don't matter after the moment ("what's a movie ticket now, like $15?"), guesses, estimates and hedged claims ("I think they're about twice as big"), pitches, and general discussion of strategy or ideas that nobody wants to dig into.
 - Work other people will do for themselves, and plans owned by "the group" with nothing for {OWNER_NAME}.
 - Audio from presentations, videos, podcasts, TV or someone else's call.
 - Small talk, reactions, jokes, banter, opinions.
 - Things already done, happening right now, or trivially immediate ("omw", "grabbing it rn", "ok bet", "will do" with no identifiable task).
-- Vague intentions with no object ("gonna work on stuff", "I'm gonna try to go through my connections at some point").
+- Vague intentions with no object ("gonna work on stuff").
 - Items that only repeat something in ALREADY LOGGED.
 
 ## Completing open tasks
