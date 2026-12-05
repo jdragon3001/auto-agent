@@ -125,8 +125,11 @@ class Index:
         """Finished tasks become searchable facts ('PS5 is in the basement closet')."""
         rows = store.query("""select id, thread_id, thread_name, title, outcome, resolved_at from tasks
                               where status='done' and outcome is not null""")
-        return self.add([("task", f"task:{r['id']}", r["thread_id"], r["thread_name"], "outcome", r["resolved_at"],
-                          f"DONE: {r['title']} -> {r['outcome']}") for r in rows])
+        n = self.add([("task", f"task:{r['id']}", r["thread_id"], r["thread_name"], "outcome", r["resolved_at"],
+                       f"DONE: {r['title']} -> {r['outcome']}") for r in rows])
+        closed = store.query("select id, title, outcome, status, threads, closed_at from topics where state='closed' and closed_at is not null")
+        return n + self.add([("topic", f"topic:{r['id']}:{int(r['closed_at'])}", "topic:" + str(r["id"]), r["title"], "outcome",
+                              r["closed_at"], f"CLOSED: {r['title']} -> {r['outcome'] or r['status']}") for r in closed])
 
     # ---- reading ---------------------------------------------------------
     def _row(self, r: sqlite3.Row, snippet: str | None = None) -> dict:

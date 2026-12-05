@@ -90,6 +90,10 @@ class RatingIn(BaseModel):
     rating: Literal["want", "dont_want"] | None
 
 
+class TopicStateIn(BaseModel):
+    state: Literal["closed", "active"]
+
+
 class LabelIn(BaseModel):
     verdict: Literal["correct", "wrong", "partly", "missed"]
     note: str | None = Field(default=None, max_length=2000)
@@ -179,6 +183,23 @@ def create_app(store: Store, token: str) -> FastAPI:
         if not store.query("select 1 from tasks where id=?", (task_id,)):
             raise HTTPException(404)
         store.execute("update tasks set rating=? where id=?", (body.rating, task_id))
+        return {"ok": True}
+
+    @app.get("/api/topics", dependencies=[Depends(auth)])
+    def topics(state: Literal["open", "active", "waiting", "closed"] | None = None, limit: int = Query(200, le=1000)):
+        return store.list_topics(state, limit)
+
+    @app.post("/api/topics/{topic_id}", dependencies=[Depends(auth)])
+    def update_topic(topic_id: int, body: TopicStateIn):
+        if not store.set_topic_state(topic_id, body.state):
+            raise HTTPException(404)
+        return {"ok": True}
+
+    @app.post("/api/topics/{topic_id}/nudge_rating", dependencies=[Depends(auth)])
+    def rate_nudge(topic_id: int, body: RatingIn):
+        if not store.query("select 1 from topics where id=?", (topic_id,)):
+            raise HTTPException(404)
+        store.execute("update topics set nudge_rating=? where id=?", (body.rating, topic_id))
         return {"ok": True}
 
     @app.get("/api/actions/summary", dependencies=[Depends(auth)])

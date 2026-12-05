@@ -61,14 +61,35 @@ class Detection(BaseModel):
 
 
 class Resolution(BaseModel):
-    """An OPEN TASK that a NEW item shows is done."""
+    """An OPEN TASK that a NEW item shows is done, or no longer needed."""
 
     task_id: int = Field(description="The T-number of the open task")
     event_ref: int = Field(description="The [n] of the NEW item that completes it")
     evidence: str = Field(description="Exact words from that item showing it is done")
     outcome: str = Field(description="The result worth remembering, e.g. 'The PS5 was found (in the basement closet)'; for answered questions, the answer")
+    kind: Literal["done", "not_needed"] = Field(
+        default="done", description="not_needed = things changed so the task no longer applies (someone else took it on, plan changed)")
+
+
+class TopicUpdate(BaseModel):
+    """Where an ongoing matter stands now: a running thread of work across conversations and channels."""
+
+    topic_id: int | None = Field(description="Number of the OPEN TOPIC this moves forward, or null to start a new topic")
+    title: str = Field(description="Short name for the matter, e.g. \"Kitchen leak repair\"")
+    status: str = Field(description="1-2 sentences: where things stand right now (not the history)")
+    state: Literal["active", "waiting", "closed"] = Field(
+        description="waiting = the next move is someone else's; closed = resolved or dropped")
+    waiting_on: str = Field(default="", description="When waiting: who, and on what (\"Landlord: to approve the plumber's quote\")")
+    nudge_after_days: float | None = Field(
+        default=None, description="When waiting: how long until a follow-up makes sense (use any time they gave)")
+    nudge_action: str = Field(default="", description="When waiting: the follow-up the AI would offer, starting with a verb")
+    outcome: str = Field(default="", description="When closed: the result worth remembering")
+    people: list[str] = Field(default_factory=list, description="People involved besides the owner")
+    keywords: list[str] = Field(default_factory=list, description="2-6 distinctive words that signal this matter")
+    event_refs: list[int] = Field(default_factory=list, description="The [n] NEW items that are about this matter")
 
 
 class WindowResult(BaseModel):
     detections: list[Detection] = Field(description="Empty when nothing in the NEW items is actionable")
+    topics: list[TopicUpdate] = Field(default_factory=list, description="Ongoing matters the NEW items move forward")
     resolved: list[Resolution] = Field(default_factory=list, description="Open tasks that NEW items complete. Usually empty")

@@ -65,6 +65,18 @@ OPEN TASKS were logged earlier. If a NEW item shows one is finished, add it to `
 - evidence: the exact words. outcome: the result worth remembering later (where something is,
   what was decided, the answer), written so it makes sense on its own.
 - A NEW item can resolve a task and also be logged as a new detection if it creates new work.
+- kind "not_needed": the situation changed so the task no longer applies (someone else is handling it, the plan
+  changed, it turned out impossible). Keep the open tasks in line with where each topic now stands.
+
+## Topics: ongoing matters
+Keep a running picture of each ongoing matter in {OWNER_NAME}'s life: something being worked out, done, or waited on over several messages, possibly across different chats, calls and channels (e.g. "Kitchen leak repair": plumber booked, landlord approving the cost, waiting on the part). OPEN TOPICS lists the ones already known.
+- Return a topic update for each matter the NEW items move forward. Use the OPEN TOPIC's number when it is the same matter (even if it started in another conversation); use null to start a new one. Most windows touch no topic or one.
+- Start a topic only for a matter with follow-through, not for small talk or a one-off question that was answered on the spot.
+- One matter per topic. When NEW items raise a different matter from an OPEN TOPIC, start a new topic for it instead of folding it in, even in the same chat with the same person (shipping a release and a teammate's locked account are two topics; a message can update both). Keep each topic's title and status about its own matter only.
+- status: rewrite it completely to say where things stand NOW, folding in what the NEW items changed (what got done, what's left, any blocker).
+- state "waiting" when the next move belongs to someone other than {OWNER_NAME}; say who and what in waiting_on. Set nudge_after_days from anything they said ("back in a couple hours" ~ 0.2, "this Sunday" = days until then, otherwise ~1-2), and nudge_action as the follow-up the AI would offer ("Draft a text to the landlord asking if the quote is approved").
+- state "closed" when it's resolved or dropped, with the outcome.
+- Topics complement detections: still log any new work in NEW items as detections, and list those items in the topic's event_refs.
 
 ## Fields
 - quote: copy the exact words from the item (no paraphrase).
@@ -100,6 +112,7 @@ def build_user_prompt(
     new: list[dict],
     already_logged: list[str],
     open_tasks: list[dict] | None = None,
+    open_topics: list[dict] | None = None,
 ) -> str:
     now_ts = new[-1]["ts"] if new else datetime.now().timestamp()
     lines = [f"NOW: {datetime.fromtimestamp(now_ts).strftime('%A %Y-%m-%d %H:%M')}",
@@ -112,6 +125,12 @@ def build_user_prompt(
         for t in open_tasks:
             where = "this conversation" if t.get("same_thread") else f"from {t.get('thread_name') or 'another conversation'}"
             lines.append(f"[T{t['id']}] {redact(t['title'])} (owner: {t['owner']}; {where}; watch: {', '.join(t.get('watch') or [])})")
+    if open_topics:
+        lines.append("\nOPEN TOPICS (ongoing matters; a NEW item may move one forward):")
+        for t in open_topics:
+            where = "this conversation" if t.get("same_thread") else "another conversation"
+            wait = f"; waiting on: {redact(t['waiting_on'])}" if t.get("waiting_on") else ""
+            lines.append(f"[topic {t['id']}] {redact(t['title'])} ({t['state']}, {where}): {redact(t['status'])}{wait}")
     if context:
         lines.append("\nCONTEXT:")
         lines += [f"[c] {_fmt_ts(e['ts'])} {e['speaker']}{' (to an AI assistant)' if e.get('skip') == 'to_agent' else ''}: "

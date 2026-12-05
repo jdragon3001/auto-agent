@@ -97,6 +97,31 @@ create table if not exists tasks (
 );
 create index if not exists tasks_status on tasks(status, created_at);
 
+create table if not exists topics (
+    id integer primary key,
+    title text not null,
+    state text not null default 'active',  -- active | waiting | closed
+    status text not null default '',       -- where things stand now
+    waiting_on text not null default '',
+    waiting_since real,
+    nudge_at real,                         -- when a follow-up becomes worth suggesting
+    nudge_action text not null default '',
+    nudge_rating text,                     -- want | dont_want
+    outcome text not null default '',
+    people text not null default '[]',
+    keywords text not null default '[]',
+    threads text not null default '[]',    -- every conversation it has come up in
+    created_at real not null,
+    updated_at real not null,
+    closed_at real,
+    closed_by text
+);
+create table if not exists topic_events (
+    topic_id integer not null references topics(id),
+    event_id integer not null references events(id),
+    primary key (topic_id, event_id)
+);
+
 create table if not exists cursors (
     source text primary key,
     value text not null,
@@ -126,7 +151,7 @@ class Store:
         if "dup_of" not in cols:  # set when another microphone already delivered the same words
             self.conn.execute("alter table events add column dup_of integer")
         tcols = {r[1] for r in self.conn.execute("pragma table_info(tasks)")}
-        for col in ("action", "action_summary", "agent_prompt", "rating"):  # actions: what the AI would do, and Jack's verdict
+        for col in ("action", "action_summary", "agent_prompt", "rating", "topic_id"):  # actions: what the AI would do, and Jack's verdict
             if tcols and col not in tcols:
                 self.conn.execute(f"alter table tasks add column {col} text")
         if tcols and "action" not in tcols:
@@ -347,6 +372,103 @@ class Store:
             if any(k in blob for k in kws) or (who & ppl):
                 other.append(r)
         return (same + other)[:limit]
+
+    # ---- topics: ongoing matters ------------------------------------------
+    def topics_for(self, thread_id: str, texts: list[str], speakers: list[str], now: float,
+                   limit: int = 8, closed_within_days: float = 2) -> list[dict]:
+        """Topics a new batch might move forward: open ones from this conversation first, then ones from
+        anywhere whose people or keywords show up (a matter can move from a text to a call to Slack).
+        Recently closed ones from this conversation too, so they can be reopened."""
+        rows = self.query("""select * from topics where state != 'closed' or closed_at >= ?
+                             order by updated_at desc limit 300""", (now - closed_within_days * 86400,))
+        blob = " ".join(texts).lower() + " " + thread_id.lower()
+        who = {x.lower().split()[0] for x in speakers if x and x not in ("me", "mic", "others")}
+        same, other = [], []
+        for r in rows:
+            t = self._topic(r)
+            if thread_id in t["threads"]:
+                same.append({**t, "same_thread": True})
+            elif t["state"] != "closed":
+                kws = [k.lower() for k in t["keywords"] if len(k) > 2]
+                ppl = {p.lower().split()[0] for p in t["people"] if p}
+                if any(k in blob for k in kws) or (who & ppl) or any(p in blob for p in ppl if len(p) > 2):
+                    other.append({**t, "same_thread": False})
+        return (same + other)[:limit]
+
+    @staticmethod
+    def _topic(r) -> dict:
+        t = dict(r)
+        for k in ("people", "keywords", "threads"):
+            t[k] = json.loads(t[k])
+        return t
+
+    def apply_topic(self, u, thread_id: str, event_ids: list[int], offered: set[int], now: float) -> int:
+        """Create or update a topic from a classifier TopicUpdate. Returns its id."""
+        with self._lock, self.conn:
+            old = None
+            if u.topic_id in offered:
+                old = self.conn.execute("select * from topics where id=?", (u.topic_id,)).fetchone()
+            waiting = u.state == "waiting"
+            nudge_at = now + u.nudge_after_days * 86400 if waiting and u.nudge_after_days is not None else None
+            if old is None:
+                cur = self.conn.execute(
+                    """insert into topics (title, state, status, waiting_on, waiting_since, nudge_at, nudge_action, outcome,
+                       people, keywords, threads, created_at, updated_at, closed_at, closed_by)
+                       values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (u.title, u.state, u.status, u.waiting_on if waiting else "", now if waiting else None, nudge_at,
+                     u.nudge_action if waiting else "", u.outcome, json.dumps(u.people[:12]), json.dumps(u.keywords[:8]),
+                     json.dumps([thread_id]), now, now, now if u.state == "closed" else None,
+                     "classifier" if u.state == "closed" else None))
+                tid = cur.lastrowid
+            else:
+                t = self._topic(old)
+                still_waiting = waiting and old["state"] == "waiting" and old["waiting_on"] == u.waiting_on
+                self.conn.execute(
+                    """update topics set title=?, state=?, status=?, waiting_on=?, waiting_since=?, nudge_at=?,
+                       nudge_action=?, nudge_rating=?, outcome=?, people=?, keywords=?, threads=?, updated_at=?,
+                       closed_at=?, closed_by=? where id=?""",
+                    (u.title or old["title"], u.state, u.status, u.waiting_on if waiting else "",
+                     (old["waiting_since"] if still_waiting else now) if waiting else None,
+                     nudge_at, u.nudge_action if waiting else "", old["nudge_rating"] if still_waiting else None,
+                     u.outcome or old["outcome"], json.dumps(list(dict.fromkeys(t["people"] + u.people))[:12]),
+                     json.dumps(list(dict.fromkeys(t["keywords"] + u.keywords))[:10]),
+                     json.dumps(list(dict.fromkeys(t["threads"] + [thread_id]))), now,
+                     now if u.state == "closed" else None, "classifier" if u.state == "closed" else None, old["id"]))
+                tid = old["id"]
+            for eid in event_ids:
+                self.conn.execute("insert or ignore into topic_events (topic_id, event_id) values (?,?)", (tid, eid))
+                self.conn.execute("""update tasks set topic_id=? where topic_id is null and detection_id in
+                                     (select id from detections where event_id=?)""", (tid, eid))
+            return tid
+
+    def list_topics(self, state: str | None = None, limit: int = 200) -> list[dict]:
+        sql, args = "select * from topics", []
+        if state == "open":
+            sql += " where state != 'closed'"
+        elif state:
+            sql += " where state=?"
+            args.append(state)
+        sql += " order by updated_at desc limit ?"
+        args.append(limit)
+        out = []
+        for r in self.query(sql, args):
+            t = self._topic(r)
+            t["actions"] = [dict(a) for a in self.query(
+                "select id, action, action_summary, title, status, rating from tasks where topic_id=? order by created_at",
+                (t["id"],))]
+            t["nudge_due"] = bool(t["state"] == "waiting" and t["nudge_at"] and t["nudge_at"] <= time.time())
+            out.append(t)
+        return out
+
+    def set_topic_state(self, topic_id: int, state: str) -> bool:
+        with self._lock, self.conn:
+            if state == "closed":
+                cur = self.conn.execute("update topics set state='closed', closed_at=?, closed_by='user', updated_at=? where id=?",
+                                        (time.time(), time.time(), topic_id))
+            else:
+                cur = self.conn.execute("update topics set state='active', closed_at=null, closed_by=null, updated_at=? where id=?",
+                                        (time.time(), topic_id))
+            return cur.rowcount > 0
 
     def resolve_task(self, task_id: int, by: str, event_id: int | None = None, evidence: str | None = None,
                      outcome: str | None = None, status: str = "done", at: float | None = None) -> bool:

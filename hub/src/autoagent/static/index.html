@@ -16,6 +16,10 @@
   h1 { font-size:16px; margin:0; }
   .tabs button, .filters select, .filters input { background:var(--card); color:var(--text); border:1px solid var(--line); border-radius:6px; padding:5px 10px; font:inherit; }
   .tabs button.on { border-color:var(--acc); color:var(--acc); }
+  .pill.waiting { color:var(--mid); border-color:var(--mid); }
+  .pill.active { color:var(--ok); border-color:var(--ok); }
+  .waiting { margin-top:6px; color:var(--mid); }
+  .nudge { margin-top:6px; display:flex; gap:8px; align-items:center; }
   .actions button.on { border-color:var(--acc); color:var(--acc); font-weight:600; }
   .pre { white-space:pre-wrap; font-size:.9em; margin-top:6px; }
   table.kinds { border-collapse:collapse; margin:8px 0 4px; }
@@ -48,7 +52,7 @@
 <body>
 <header>
   <h1>autoagent</h1>
-  <div class="tabs"><button data-tab="log" class="on">Activity log</button><button data-tab="tasks">Actions</button><button data-tab="feed">Raw feed</button></div>
+  <div class="tabs"><button data-tab="topics" class="on">Topics</button><button data-tab="log">Activity log</button><button data-tab="tasks">Actions</button><button data-tab="feed">Raw feed</button></div>
   <div class="filters">
     <label class="muted">min confidence <select id="minconf"><option>0</option><option>0.3</option><option selected>0.5</option><option>0.7</option></select></label>
     <input id="q" placeholder="filter text…">
@@ -57,7 +61,8 @@
 </header>
 <main>
   <section class="stats" id="stats"></section>
-  <section id="log"></section>
+  <section id="log" hidden></section>
+  <section id="topics"></section>
   <section id="tasks" hidden></section>
   <section id="feed" class="feed" hidden></section>
 </main>
@@ -196,6 +201,31 @@ async function loadTasks() {
       el("div", { class: "actions" }, rate(t, "want", "👍"), rate(t, "dont_want", "👎"), status(t, "open", "↺ reopen"))))));
 }
 
+async function loadTopics() {
+  const [open, closed] = await Promise.all([api("/api/topics?state=open"), api("/api/topics?state=closed&limit=50")]);
+  const box = document.getElementById("topics"); box.replaceChildren();
+  const q = document.getElementById("q").value.toLowerCase();
+  const keep = t => !q || JSON.stringify(t).toLowerCase().includes(q);
+  const post = async (path, body) => { await api(path, { method: "POST", body: JSON.stringify(body) }); loadTopics(); };
+  const ago = ts => { const h = (Date.now() / 1000 - ts) / 3600; return h < 1 ? Math.round(h * 60) + " min" : h < 48 ? Math.round(h) + " h" : Math.round(h / 24) + " days"; };
+  const card = t => el("div", { class: "card" + (t.state === "closed" ? " low" : "") },
+    el("div", { class: "meta" }, el("span", { class: "pill " + t.state }, t.state), el("span", {}, "updated " + fmt(t.updated_at)),
+      t.people.length ? el("span", {}, t.people.join(", ")) : null, el("span", {}, `${t.threads.length} conversation${t.threads.length > 1 ? "s" : ""}`)),
+    el("div", { class: "intent" }, t.title),
+    el("div", {}, t.state === "closed" && t.outcome ? t.outcome : t.status),
+    t.waiting_on ? el("div", { class: "waiting" }, `⏳ Waiting on ${t.waiting_on} (${ago(t.waiting_since)})`) : null,
+    t.nudge_due ? el("div", { class: "nudge" }, el("span", {}, "Follow-up suggested: " + t.nudge_action),
+      el("button", { class: t.nudge_rating === "want" ? "on" : "", onclick: () => post(`/api/topics/${t.id}/nudge_rating`, { rating: t.nudge_rating === "want" ? null : "want" }) }, "👍"),
+      el("button", { class: t.nudge_rating === "dont_want" ? "on" : "", onclick: () => post(`/api/topics/${t.id}/nudge_rating`, { rating: t.nudge_rating === "dont_want" ? null : "dont_want" }) }, "👎")) : null,
+    t.actions.length ? el("details", {}, el("summary", {}, `${t.actions.length} action${t.actions.length > 1 ? "s" : ""}`),
+      ...t.actions.map(a => el("div", { class: "muted" }, `${a.status === "open" ? "•" : "✓"} ${a.action_summary || a.title}`))) : null,
+    el("div", { class: "actions" }, t.state === "closed" ? el("button", { onclick: () => post(`/api/topics/${t.id}`, { state: "active" }) }, "↺ reopen")
+                                                      : el("button", { onclick: () => post(`/api/topics/${t.id}`, { state: "closed" }) }, "✓ close")));
+  box.append(el("h3", {}, `Ongoing (${open.length})`));
+  for (const t of open.filter(keep)) box.append(card(t));
+  if (closed.length) box.append(el("details", {}, el("summary", {}, `Closed recently (${closed.length})`), ...closed.filter(keep).map(card)));
+}
+
 async function loadFeed() {
   const rows = await api("/api/events?limit=300");
   const box = document.getElementById("feed"); box.replaceChildren();
@@ -203,17 +233,17 @@ async function loadFeed() {
     el("span", { class: "muted" }, `${r.source} · ${r.speaker}`), el("span", {}, (r.thread_name ? `[${r.thread_name}] ` : "") + r.text)));
 }
 
-let tab = "log";
+let tab = "topics";
 async function refresh() {
-  try { document.getElementById("err").textContent = ""; await loadStats(); tab === "log" ? await loadLog() : tab === "tasks" ? await loadTasks() : await loadFeed(); }
+  try { document.getElementById("err").textContent = ""; await loadStats(); tab === "log" ? await loadLog() : tab === "tasks" ? await loadTasks() : tab === "topics" ? await loadTopics() : await loadFeed(); }
   catch (e) { document.getElementById("err").textContent = TOKEN ? e.message : "Open the link printed by `autoagent serve` (it carries the token)."; }
 }
 document.querySelectorAll(".tabs button").forEach(b => b.addEventListener("click", () => {
   tab = b.dataset.tab; document.querySelectorAll(".tabs button").forEach(x => x.classList.toggle("on", x === b));
-  for (const id of ["log", "tasks", "feed"]) document.getElementById(id).hidden = tab !== id; refresh();
+  for (const id of ["topics", "log", "tasks", "feed"]) document.getElementById(id).hidden = tab !== id; refresh();
 }));
 document.getElementById("minconf").addEventListener("change", refresh);
-document.getElementById("q").addEventListener("input", () => tab === "tasks" ? loadTasks() : loadLog());
+document.getElementById("q").addEventListener("input", () => tab === "tasks" ? loadTasks() : tab === "topics" ? loadTopics() : loadLog());
 refresh(); setInterval(() => { if (!document.hidden && !document.activeElement?.closest?.(".actions")) refresh(); }, 15000);
 </script>
 </body>
