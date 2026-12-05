@@ -40,7 +40,7 @@ struct MenuContent: View {
         Text(hubLine)
         Text(services.paused ? "Mac mic: paused" : (services.listening ? "Mac mic: listening" : "Mac mic: starting…"))
         Text("iPhone: \(services.iphone)")
-        if let n = services.openTasks { Text("Open tasks: \(n)") }
+        if let n = services.openTasks { Text("Open actions: \(n)") }
         if !services.imessageOK {
             Button("iMessage needs Full Disk Access…") { openFullDiskAccess() }
         }
@@ -85,7 +85,7 @@ struct DashboardView: View {
                       systemImage: services.paused ? "pause.circle" : "waveform")
                     .foregroundStyle(services.paused ? .orange : .green)
                 Text("iPhone: \(services.iphone)").foregroundStyle(.secondary)
-                if let n = services.openTasks { Text("\(n) open tasks").foregroundStyle(.secondary) }
+                if let n = services.openTasks { Text("\(n) open actions").foregroundStyle(.secondary) }
                 if !services.imessageOK {
                     Button("iMessage needs Full Disk Access") { openFullDiskAccess() }
                 }

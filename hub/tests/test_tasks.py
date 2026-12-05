@@ -14,7 +14,7 @@ def ev(i, text, thread="imessage:dana", speaker="Dana", ts=None):
 def det(ref, kws=("PS5", "Xbox")):
     return Detection(event_ref=ref, intent_type="request_to_other", owner="me", quote="look for ps5",
                      interpreted_intent="Jack needs to look for the PS5 or Xbox for Dana", ai_can_help="no",
-                     action="add_todo", tools_needed=[], agent_prompt="", urgency="today", confidence=0.8,
+                     action="add_todo", action_summary="Add a to-do to look for the PS5 or Xbox", tools_needed=[], agent_prompt="", urgency="today", confidence=0.8,
                      watch_keywords=list(kws))
 
 
@@ -120,3 +120,21 @@ def test_task_api(tmp_path):
     assert c.post("/api/tasks/999", json={"status": "done"}, headers=h).status_code == 404
     assert c.post(f"/api/tasks/{tid}", json={"status": "deleted"}, headers=h).status_code == 422
     assert c.get("/api/briefs/1", headers=h).status_code == 404
+
+
+def test_actions_are_open_ended_and_rated(tmp_path):
+    from fastapi.testclient import TestClient
+
+    from autoagent.server import create_app
+    s = Store(tmp_path / "a.db")
+    s.add_events([ev(1, "Can u look for ps5 or Xbox")])
+    d = det(1)
+    d.action, d.action_summary = "compare_console_prices", "Compare PS5 and Xbox prices at nearby stores and send the cheapest in stock"
+    Classifier(s, Scripted(WindowResult(detections=[d]))).classify_window("imessage:dana", s.pending_events("imessage:dana", 5), now=2000)
+    c, h = TestClient(create_app(s, "tok")), {"Authorization": "Bearer tok"}
+    t = c.get("/api/tasks?status=open", headers=h).json()[0]
+    assert (t["action"], t["action_summary"], t["rating"]) == ("compare_console_prices", d.action_summary, None)
+    assert t["agent_prompt"] == d.agent_prompt
+    assert c.post(f"/api/tasks/{t['id']}/rate", headers=h, json={"rating": "want"}).status_code == 200
+    assert c.get("/api/actions/summary", headers=h).json() == [{"action": "compare_console_prices", "n": 1, "want": 1, "dont_want": 0}]
+    assert c.post(f"/api/tasks/{t['id']}/rate", headers=h, json={"rating": "maybe"}).status_code == 422

@@ -70,7 +70,8 @@ OPEN TASKS were logged earlier. If a NEW item shows one is finished, add it to `
 - quote: copy the exact words from the item (no paraphrase).
 - interpreted_intent: one sentence, with pronouns and references resolved from context ("the plant" -> "the closing plant Sam called about").
 - owner: "me", or the name of the person who owes {OWNER_NAME} something. Never "group".
-- action: what an agent would do. research/fact_check -> web_research or fact_check; commitment/reminder -> add_todo or set_reminder (or draft_message if the commitment is to send someone something); scheduling -> calendar_hold.
+- action: the action an AI agent would take for {OWNER_NAME}, named freely as a general kind in 1-3 snake_case words (order_product, research, draft_email, build_lead_list), never with the topic in it; the specifics go in action_summary. Don't limit yourself to obvious ones: imagine the most useful thing a capable assistant with access to the web, email, calendar, messages, files, shopping and code could actually do (research, draft_email, add_todo, calendar_hold, order_on_amazon, compare_quotes, build_lead_list, fill_out_form, book_table...). Adding a to-do is right only when the work truly needs {OWNER_NAME} personally.
+- action_summary: always filled: one line starting with a verb: exactly what the AI would do and deliver ("Research Stripe's international card fees and send Jack a 3-line summary", "Draft a text to Derek attaching the Orbit pricing sheet").
 - tools_needed: concrete tools from: web_search, web_fetch, gmail, calendar, reminders, notion, linear, imessage_send, slack_send, contacts, drive, github, browser, maps, finance_data, code_exec. Add a new short name only if none fit.
 - agent_prompt: a self-contained instruction an agent could run with no other context. Empty string when action is none.
 - ai_can_help: fully (agent can finish it), partially (agent can prep or draft), no (needs the human, e.g. physically drop off a package).

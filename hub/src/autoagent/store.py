@@ -125,17 +125,15 @@ class Store:
             self.conn.execute("alter table events add column attempts integer not null default 0")
         if "dup_of" not in cols:  # set when another microphone already delivered the same words
             self.conn.execute("alter table events add column dup_of integer")
+        tcols = {r[1] for r in self.conn.execute("pragma table_info(tasks)")}
+        for col in ("action", "action_summary", "agent_prompt", "rating"):  # actions: what the AI would do, and Jack's verdict
+            if tcols and col not in tcols:
+                self.conn.execute(f"alter table tasks add column {col} text")
+        if tcols and "action" not in tcols:
+            self.conn.execute("""update tasks set action=(select d.action from detections d where d.id=tasks.detection_id),
+                                 agent_prompt=(select json_extract(d.data,'$.agent_prompt') from detections d where d.id=tasks.detection_id)""")
         if "skip" not in cols:  # kept for context and search, never classified (e.g. 'to_agent': dictated to an AI)
             self.conn.execute("alter table events add column skip text")
-        with self.conn:  # detections from before tasks existed become open tasks once
-            self.conn.execute(
-                """insert or ignore into tasks (detection_id, thread_id, thread_name, title, owner, intent_type, watch,
-                       people, created_at)
-                   select d.id, d.thread_id, e.thread_name, json_extract(d.data,'$.interpreted_intent'),
-                          json_extract(d.data,'$.owner'), d.intent_type, coalesce(json_extract(d.data,'$.watch_keywords'),'[]'),
-                          json_array(e.speaker), d.created_at
-                   from detections d join events e on e.id=d.event_id
-                   where d.action != 'none' and d.id not in (select detection_id from tasks)""")
         try:
             self.path.chmod(0o600)
         except OSError:
@@ -268,9 +266,10 @@ class Store:
                     ev = self.conn.execute("select thread_name, speaker from events where id=?", (eid,)).fetchone()
                     self.conn.execute(
                         """insert or ignore into tasks (detection_id, thread_id, thread_name, title, owner, intent_type,
-                           watch, people, created_at) values (?,?,?,?,?,?,?,?,?)""",
+                           watch, people, created_at, action, action_summary, agent_prompt) values (?,?,?,?,?,?,?,?,?,?,?,?)""",
                         (cur.lastrowid, thread, ev["thread_name"], d.interpreted_intent, d.owner, d.intent_type,
-                         json.dumps(d.watch_keywords[:8]), json.dumps([ev["speaker"]]), now),
+                         json.dumps(d.watch_keywords[:8]), json.dumps([ev["speaker"]]), now,
+                         d.action, d.action_summary, d.agent_prompt),
                     )
 
     def list_detections(self, limit: int = 200, min_conf: float = 0.0) -> list[dict]:

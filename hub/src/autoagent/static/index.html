@@ -16,6 +16,10 @@
   h1 { font-size:16px; margin:0; }
   .tabs button, .filters select, .filters input { background:var(--card); color:var(--text); border:1px solid var(--line); border-radius:6px; padding:5px 10px; font:inherit; }
   .tabs button.on { border-color:var(--acc); color:var(--acc); }
+  .actions button.on { border-color:var(--acc); color:var(--acc); font-weight:600; }
+  .pre { white-space:pre-wrap; font-size:.9em; margin-top:6px; }
+  table.kinds { border-collapse:collapse; margin:8px 0 4px; }
+  table.kinds th, table.kinds td { padding:4px 14px 4px 0; text-align:left; border-bottom:1px solid var(--line); }
   main { max-width:980px; margin:0 auto; padding:16px 20px 60px; }
   .stats { display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); gap:10px; margin-bottom:16px; }
   .stat { background:var(--card); border:1px solid var(--line); border-radius:8px; padding:10px 12px; }
@@ -44,7 +48,7 @@
 <body>
 <header>
   <h1>autoagent</h1>
-  <div class="tabs"><button data-tab="log" class="on">Activity log</button><button data-tab="tasks">Tasks</button><button data-tab="feed">Raw feed</button></div>
+  <div class="tabs"><button data-tab="log" class="on">Activity log</button><button data-tab="tasks">Actions</button><button data-tab="feed">Raw feed</button></div>
   <div class="filters">
     <label class="muted">min confidence <select id="minconf"><option>0</option><option>0.3</option><option selected>0.5</option><option>0.7</option></select></label>
     <input id="q" placeholder="filter text…">
@@ -95,7 +99,7 @@ async function loadStats() {
   }
   box.append(stat(s.events, "events captured"), stat(s.detections, "detections"), stat(s.pending, "waiting to classify"),
     stat(s.run_errors, "classifier errors"),
-    stat((s.tasks || {}).open || 0, "open tasks"), stat((s.tasks || {}).done || 0, "tasks done"),
+    stat((s.tasks || {}).open || 0, "open actions"), stat((s.tasks || {}).done || 0, "done"),
     ...Object.entries(s.devices || {}).map(([n, d]) => stat(d.state, `${n} · ${d.app_state || ""} · ${d.seconds_ago}s ago`)),
     el("div", { class: "stat" }, el("span", {}, "would-do actions"), bars(s.detections_by_action)),
     el("div", { class: "stat" }, el("span", {}, "tools needed"), bars(s.tools_needed)),
@@ -153,28 +157,43 @@ function briefDetails(detId) {
 }
 
 async function loadTasks() {
-  const [open, done, dismissed] = await Promise.all(["open", "done", "dismissed"].map(st => api(`/api/tasks?status=${st}&limit=300`)));
+  const [open, done, dismissed, kinds] = await Promise.all([
+    ...["open", "done", "dismissed"].map(st => api(`/api/tasks?status=${st}&limit=300`)), api("/api/actions/summary")]);
   const box = document.getElementById("tasks"); box.replaceChildren();
   const q = document.getElementById("q").value.toLowerCase();
   const keep = t => !q || JSON.stringify(t).toLowerCase().includes(q);
-  const act = (t, status, label) => el("button", { onclick: async () => {
-    await api(`/api/tasks/${t.id}`, { method: "POST", body: JSON.stringify({ status }) }); loadTasks(); } }, label);
-  box.append(el("h3", {}, `Open (${open.length})`));
+  const post = async (path, body) => { await api(path, { method: "POST", body: JSON.stringify(body) }); loadTasks(); };
+  const rate = (t, r, label) => el("button", { class: t.rating === r ? "on" : "",
+    onclick: () => post(`/api/tasks/${t.id}/rate`, { rating: t.rating === r ? null : r }) }, label);
+  const status = (t, st, label) => el("button", { onclick: () => post(`/api/tasks/${t.id}`, { status: st }) }, label);
+  const name = a => (a || "?").replaceAll("_", " ");
+
+  // Every kind of action the AI has imagined so far, and how you rated them: the list to decide what to build.
+  if (kinds.length) {
+    const tbl = el("table", { class: "kinds" }, el("tr", {}, el("th", {}, "action the AI imagined"), el("th", {}, "times"), el("th", {}, "👍"), el("th", {}, "👎")),
+      ...kinds.map(k => el("tr", {}, el("td", {}, name(k.action)), el("td", {}, String(k.n)), el("td", {}, String(k.want || 0)), el("td", {}, String(k.dont_want || 0)))));
+    box.append(el("details", {}, el("summary", {}, `Kinds of actions (${kinds.length})`), tbl));
+  }
+  box.append(el("h3", {}, `Open (${open.length}): would you want the AI to do this?`));
   for (const t of open.filter(keep)) box.append(el("div", { class: "card" },
-    el("div", { class: "meta" }, el("span", {}, fmt(t.created_at)), el("span", { class: "pill" }, t.intent_type), el("span", {}, t.thread_name || ""),
-      el("span", {}, "owner " + t.owner), el("span", {}, "watching: " + t.watch.join(", "))),
-    el("div", { class: "intent" }, t.title),
+    el("div", { class: "meta" }, el("span", { class: "pill" }, name(t.action)), el("span", {}, fmt(t.created_at)), el("span", {}, t.thread_name || ""),
+      t.owner && t.owner !== "me" ? el("span", {}, "owed by " + t.owner) : null),
+    el("div", { class: "intent" }, t.action_summary || t.title),
+    t.action_summary ? el("div", { class: "muted" }, t.title) : null,
     el("div", { class: "quote" }, `${t.source_speaker}: “${t.source_text.slice(0, 300)}”`),
-    el("div", { class: "actions" }, act(t, "done", "✓ done"), act(t, "dismissed", "✗ dismiss"))));
+    t.agent_prompt ? el("details", {}, el("summary", {}, "what the agent would be told"), el("div", { class: "muted pre" }, t.agent_prompt)) : null,
+    el("div", { class: "actions" }, rate(t, "want", "👍 want this"), rate(t, "dont_want", "👎 don't want"),
+      status(t, "done", "✓ already done"), status(t, "dismissed", "✗ dismiss"))));
   box.append(el("h3", {}, `Done automatically or by you (${done.length})`));
   for (const t of done.filter(keep)) box.append(el("div", { class: "card" },
     el("div", { class: "meta" }, el("span", {}, "done " + fmt(t.resolved_at)), el("span", { class: "pill" }, "by " + t.resolved_by), el("span", {}, t.thread_name || "")),
     el("div", { class: "intent" }, t.outcome || t.title),
-    el("div", { class: "muted" }, "Task: " + t.title),
+    el("div", { class: "muted" }, (t.action_summary || t.title)),
     t.evidence ? el("div", { class: "quote" }, "“" + t.evidence + "”") : null,
-    el("div", { class: "actions" }, act(t, "open", "↺ reopen"))));
+    el("div", { class: "actions" }, status(t, "open", "↺ reopen"))));
   if (dismissed.length) box.append(el("details", {}, el("summary", {}, `Dismissed (${dismissed.length})`),
-    ...dismissed.filter(keep).map(t => el("div", { class: "card low" }, el("div", {}, t.title), el("div", { class: "muted" }, t.outcome || "")))));
+    ...dismissed.filter(keep).map(t => el("div", { class: "card low" }, el("div", {}, t.action_summary || t.title),
+      el("div", { class: "actions" }, rate(t, "want", "👍"), rate(t, "dont_want", "👎"), status(t, "open", "↺ reopen"))))));
 }
 
 async function loadFeed() {

@@ -86,6 +86,10 @@ class TaskUpdate(BaseModel):
     outcome: str | None = Field(default=None, max_length=2000)
 
 
+class RatingIn(BaseModel):
+    rating: Literal["want", "dont_want"] | None
+
+
 class LabelIn(BaseModel):
     verdict: Literal["correct", "wrong", "partly", "missed"]
     note: str | None = Field(default=None, max_length=2000)
@@ -168,6 +172,22 @@ def create_app(store: Store, token: str) -> FastAPI:
             store.execute("update tasks set status=?, resolved_at=?, outcome=coalesce(?, outcome), resolved_by='user' where id=?",
                           (body.status, time.time(), body.outcome, task_id))
         return {"ok": True}
+
+    @app.post("/api/tasks/{task_id}/rate", dependencies=[Depends(auth)])
+    def rate_task(task_id: int, body: RatingIn):
+        """Would Jack want the AI to take this action? Used to decide which actions to build."""
+        if not store.query("select 1 from tasks where id=?", (task_id,)):
+            raise HTTPException(404)
+        store.execute("update tasks set rating=? where id=?", (body.rating, task_id))
+        return {"ok": True}
+
+    @app.get("/api/actions/summary", dependencies=[Depends(auth)])
+    def actions_summary():
+        """Every kind of action the AI has imagined, how often, and how Jack rated them."""
+        rows = store.query("""select coalesce(action,'?') action, count(*) n, sum(rating='want') want,
+                                     sum(rating='dont_want') dont_want from tasks where status != 'dismissed' or rating is not null
+                              group by 1 order by n desc""")
+        return [dict(r) for r in rows]
 
     @app.get("/api/briefs/{det_id}", dependencies=[Depends(auth)])
     def brief(det_id: int):

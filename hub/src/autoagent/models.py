@@ -35,17 +35,6 @@ IntentType = Literal[
     "scheduling",
 ]
 
-Action = Literal[
-    "web_research",
-    "fact_check",
-    "add_todo",
-    "set_reminder",
-    "draft_message",
-    "calendar_hold",
-    "code_task",
-    "summarize",
-    "none",
-]
 
 
 class Detection(BaseModel):
@@ -57,7 +46,11 @@ class Detection(BaseModel):
     quote: str = Field(description="The exact words that carry the intent, copied from the input")
     interpreted_intent: str = Field(description="One sentence: what the person actually wants or committed to, with the context filled in")
     ai_can_help: Literal["fully", "partially", "no"]
-    action: Action
+    action: str = Field(description="Short snake_case name for the action an AI agent would take, any action you can "
+                                    "imagine an agent doing (e.g. research, add_todo, draft_email, order_on_amazon, "
+                                    "book_table, compare_prices, build_lead_list); 'none' only if nothing should happen")
+    action_summary: str = Field(description="One line, starting with a verb: exactly what the AI would do, "
+                                "e.g. 'Research Stripe's international card fees and send Jack a 3-line summary'")
     tools_needed: list[str] = Field(description="Tools an agent would need, e.g. web_search, gmail, calendar, imessage_send, notion, github, browser")
     agent_prompt: str = Field(description="The self-contained prompt you would hand an agent to do it; empty if action is none")
     urgency: Literal["now", "today", "this_week", "someday"]

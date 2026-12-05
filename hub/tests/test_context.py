@@ -87,7 +87,7 @@ def _detect(s):
     rows = s.pending_events("imessage:g", 10)
     run = s.start_run("imessage:g", [r["id"] for r in rows], "m", "b")
     d = Detection(event_ref=2, intent_type="curiosity", owner="Alex", quote="some regulation stuff",
-                  interpreted_intent="what regulation?", ai_can_help="fully", action="web_research",
+                  interpreted_intent="what regulation?", ai_can_help="fully", action="web_research", action_summary="Look up the regulation",
                   tools_needed=["web_search"], agent_prompt="find regs", urgency="today", confidence=0.8)
     s.finish_run(run, [r["id"] for r in rows], [(rows[1]["id"], d)], {}, 1)
     return s.list_detections()[0]["id"]
