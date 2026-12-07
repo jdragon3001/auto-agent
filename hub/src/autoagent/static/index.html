@@ -389,13 +389,13 @@ async function showConv(id) {
 // Who spoke: voices told apart on this Mac. Naming one teaches the hub that person's voice.
 function speakersCard(c, post) {
   if (!c.speakers || !c.speakers.length) {
-    if (c.stream.startsWith("phone_room")) return el("div", { class: "muted" }, "Speakers not separated: voices are told apart only from the Mac's microphone (the iPhone keeps no audio).");
+    if (c.stream.startsWith("phone_room")) return el("div", { class: "muted" }, "Speakers not separated: the iPhone hadn't sent its audio for this conversation (it sends it only while the AutoAgent app is listening).");
     return c.speakers_error ? el("div", { class: "muted" }, "Speakers not separated: " + c.speakers_error) : null;
   }
   const how = sp => sp.named_by === "jack" ? "named by you" : sp.named_by === "dictation" ? "learned from your dictation"
     : sp.name ? `recognized (${Math.round(sp.score * 100)}% match)` : sp.score ? `closest known voice ${Math.round(sp.score * 100)}%` : "";
   return el("div", { class: "card" }, el("h4", {}, "Speakers"),
-    el("div", { class: "muted" }, "Told apart by voice on this Mac. Name a voice once and it's recognized from then on; then rewrite the notes."),
+    el("div", { class: "muted" }, "Told apart by voice, on the Mac, from the microphone that heard most of it. Name a voice once and it's recognized from then on; then rewrite the notes."),
     ...c.speakers.map(sp => {
       const name = el("input", { placeholder: "who is this?", style: "width:150px" });
       return el("div", { class: "row2 actions" }, el("b", {}, sp.label), el("span", { class: "muted" }, `${sp.seconds}s · ${how(sp)}`),

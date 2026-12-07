@@ -1,7 +1,8 @@
-"""Conversations: split speech into conversations and write notes for each one, once, after it is over.
+"""Conversations: split everything captured into conversations and write notes and actions for each one,
+once, after it is over. Speech and text messages go through the same steps.
 
-A conversation is a stretch of speech in one stream (the room microphones, or one call) with no
-silence longer than the quiet window (10 minutes by default). Its notes are written only after the
+A conversation is a stretch of talk in one stream (the room microphones, one call, or one message thread)
+with no silence longer than the quiet window (10 minutes by default). Its notes are written only after the
 quiet window has passed, measured both from the last words spoken and from the last upload (phones
 send audio late), so picking a conversation back up after 5 minutes keeps it one conversation and
 nothing is written twice. If the talk picks back up within the quiet window after notes were
@@ -32,13 +33,17 @@ from autoagent.redact import redact
 from autoagent.segmenting import Segmenter
 from autoagent.speakers import Speakers
 from autoagent.store import Store
+from autoagent.worker import SPEECH_SOURCES
 
 log = logging.getLogger("autoagent.conversations")
 
-SPEECH = ("mac_mic", "phone_mic", "call_transcript")
 MAX_ATTEMPTS = 3
 RETRY_AFTER_S = 300
 PREVIOUS_WITHIN_S = 2 * 3600       # an earlier conversation this close is shown to the notes writer
+EARLIER_MESSAGES = 15              # a message thread's lines before this conversation, shown as context
+EARLIER_MESSAGES_S = 24 * 3600
+RECENT_ACTIONS_S = 24 * 3600       # open actions this recent are shown so they aren't logged twice
+MAX_LOGGED = 60
 MAX_TRANSCRIPT_CHARS = 300_000     # ~75k tokens; longer transcripts keep their start and end
 NOTES_TIMEOUT_S = 900
 
@@ -49,6 +54,10 @@ def stream_of(thread_id: str) -> str:
         if thread_id.startswith(place + ":"):
             return place
     return thread_id
+
+
+def spoken(stream: str) -> bool:
+    return stream.split(":", 1)[0] in SPEECH_SOURCES
 
 
 def words(text: str) -> int:
@@ -75,7 +84,8 @@ class NotesResult(BaseModel):
     actions: list[ConversationAction] = Field(default_factory=list, description="See ACTIONS in the instructions")
 
 
-FRAME = f"""You write notes on one conversation for {OWNER_NAME}, from a transcript his own devices captured.
+FRAME = f"""You write notes on one conversation for {OWNER_NAME}, from a transcript his own devices captured
+or a stretch of one of his text message threads.
 Return the fields of the schema. {OWNER_NAME}'s instructions for how to write the notes follow these, and
 they win over anything else here about the notes.
 
@@ -97,10 +107,13 @@ lose something he said, so read the whole transcript for these:
 - favours he offered or was asked for at home ("help me bring the pillows down this week")
 Take the final word: when something was walked back or settled later, log where it ended up, or nothing.
 Skip only: what was done on the spot, plans that belong to other people with nothing for {OWNER_NAME},
-pure opinion or banter, TV or video audio, and anything in ALREADY LOGGED. Write each action_summary so it
+pure opinion or banter, TV or video audio, and anything in ALREADY ON HIS LIST. Write each action_summary so it
 makes sense on its own. confidence: 0.6 or more for anything he would plausibly want on his list (only
 those become actions); lower only when you doubt he'd want it. Use ACTION KINDS and AREAS from the input.
-`at` is the time of the line it was said on. No actions for media, dictation or noise.
+`at` is the time of the line it was said on. owner is who has to act: {OWNER_NAME} ('me') or the person's name.
+When speakers aren't separated, work out who from what is said (e.g. "Dad, send me the Plex password" ->
+owner Dad); use 'group' only for something everyone present will do together. No actions for media, dictation
+or noise.
 
 """
 
@@ -132,6 +145,10 @@ def source_line(stream: str, thread_name: str | None, separated: bool = False) -
                 "unless the call was on speaker.")
     if stream.startswith("call_transcript:"):
         return f"Call ({name}). 'me' is {OWNER_NAME}'s microphone; 'others' is everyone else on the call."
+    if not spoken(stream):
+        kind = {"slack": "Slack messages", "gmail": "Email", "mac_typed": f"What {OWNER_NAME} typed on his Mac"}
+        return (f"{kind.get(stream.split(':', 1)[0], 'Text messages')} with {name}. 'me' is {OWNER_NAME}. A short "
+                "exchange needs only a line or two of notes.")
     return f"{name}. Speakers are not separated."
 
 
@@ -142,7 +159,7 @@ VOICES_NOTE = (f"Speakers were told apart by voice on this Mac: names are recogn
 
 def build_notes_input(stream: str, thread_name: str | None, rows: list, previous: dict | None,
                       voices: dict[str, dict] | None = None, continues: dict | None = None,
-                      catalog_block: str = "", logged: list[str] = ()) -> str:
+                      catalog_block: str = "", logged: list[str] = (), earlier: list = ()) -> str:
     voices = voices or {}
     start, end = rows[0]["ts"], rows[-1]["ts"]
     lines = ([catalog_block, ""] if catalog_block else []) + [
@@ -157,8 +174,11 @@ def build_notes_input(stream: str, thread_name: str | None, rows: list, previous
         lines.append(f"PICKS UP AN EARLIER CONVERSATION from {datetime.fromtimestamp(continues['start_ts']).strftime('%H:%M')} "
                      f"(write these notes on what is new here, and say it continues that one): "
                      f"{continues['title']}: {continues['summary']}")
+    if earlier:
+        lines.append("EARLIER IN THE THREAD (already read, context only: log nothing from these lines):\n" + "\n".join(
+            f"[{datetime.fromtimestamp(r['ts']).strftime('%a %H:%M')}] {r['speaker']}: {redact(r['text'])}" for r in earlier))
     if logged:
-        lines.append("ALREADY LOGGED from this conversation (don't log again):\n" + "\n".join(f"- {a}" for a in logged))
+        lines.append("ALREADY ON HIS LIST (from this conversation or lately from anywhere; don't log again):\n" + "\n".join(f"- {a}" for a in logged))
     body = [f"[{datetime.fromtimestamp(r['ts']).strftime('%H:%M:%S')}] "
             f"{voices[r['speaker_cluster']]['label'] if r['speaker_cluster'] in voices else r['speaker']}"
             f"{spoken_to(r)}: {redact(r['text'])}" for r in rows]
@@ -200,12 +220,11 @@ class Conversations:
     # --- splitting speech into conversations ---------------------------------------------
 
     def assign(self) -> int:
-        """Put every new speech event into the conversation it continues, or start a new one."""
+        """Put every new event into the conversation it continues, or start a new one."""
         q = self.quiet_s()
-        marks = ",".join("?" * len(SPEECH))
         rows = self.store.query(
-            f"""select id, thread_id, ts, received_at from events where conversation_id is null and dup_of is null
-                and source in ({marks}) order by ts, id limit 5000""", SPEECH)
+            """select id, thread_id, ts, received_at from events where conversation_id is null and dup_of is null
+               order by ts, id limit 5000""")
         s = self.store
         with s._lock, s.conn:
             for r in rows:
@@ -234,10 +253,11 @@ class Conversations:
         return len(rows)
 
     def split_by_subject(self, now: float) -> int:
-        """While talk goes on, cut a conversation where the subject changed (see segmenting.py)."""
+        """While talk goes on, cut a conversation where the subject changed (see segmenting.py). Message
+        threads aren't cut: their quiet gaps already separate one exchange from the next."""
         made = 0
         for c in self.store.query("select * from conversations where state='open'"):
-            if self.segmenter.due(c, now):
+            if spoken(c["stream"]) and self.segmenter.due(c, now):
                 made += len(self.segmenter.check(c["id"], now))
         return made
 
@@ -248,16 +268,17 @@ class Conversations:
         min_words = int(settings.get(self.store, "notes_min_words"))
         quiet = "state='open' and end_ts <= ? and last_received <= ?"
         for c in self.store.query(f"select * from conversations where {quiet}", (now - q, now - q)):
-            if self.segmenter.due(c, now, final=True):   # the last stretch may hold a change of subject too
+            if spoken(c["stream"]) and self.segmenter.due(c, now, final=True):   # the last stretch may hold a change of subject too
                 self.segmenter.check(c["id"], now, final=True)
         self.store.execute(f"update conversations set state='closing', closed_at=? where {quiet}", (now, now - q, now - q))
         closed = 0
-        for c in self.store.query("""select id, notes_id, coalesce(noted_upto, 0) upto from conversations
+        for c in self.store.query("""select id, stream, notes_id, coalesce(noted_upto, 0) upto from conversations
                                      where state='closing'"""):
             texts = self.store.query("""select text from events where conversation_id=? and dup_of is null and id > ?
                                         and coalesce(skip,'') != 'to_agent'""", (c["id"], c["upto"]))
             n = sum(words(t["text"]) for t in texts)
-            if n >= min_words:
+            # the word floor keeps stray mic fragments out; every typed message was meant
+            if n >= (min_words if spoken(c["stream"]) else 1):
                 state = "queued"
             else:  # too little to write notes on, or too little new since the notes were written
                 state = "noted" if c["notes_id"] else "short"
@@ -303,11 +324,19 @@ class Conversations:
         prompt = s.prompt("notes")
         model = settings.get(s, "notes_model")
         backend = self.backend_factory(FRAME + (prompt["body"] if prompt else DEFAULT_NOTES_PROMPT), model)
+        # what is already on his list: this conversation's actions, and anything opened lately from any
+        # thread or microphone (the same plan often turns up in a room and in a text)
         logged = [r["s"] for r in s.query(
-            """select coalesce(json_extract(d.data,'$.action_summary'), d.action) s from detections d
-               join events e on e.id=d.event_id where e.conversation_id=? and d.action != 'none' order by d.id""", (cid,))]
+            """select coalesce(t.action_summary, t.title) s from tasks t join detections d on d.id=t.detection_id
+               join events e on e.id=d.event_id where e.conversation_id=?
+                 or (t.status='open' and t.created_at >= ?) order by t.id desc limit ?""",
+            (cid, (now or time.time()) - RECENT_ACTIONS_S, MAX_LOGGED))][::-1]
+        earlier = [] if spoken(c["stream"]) else list(reversed(s.query(
+            """select speaker, text, ts from events where thread_id=? and dup_of is null and ts < ? and ts >= ?
+               order by ts desc, id desc limit ?""",
+            (rows[0]["thread_id"], rows[0]["ts"], rows[0]["ts"] - EARLIER_MESSAGES_S, EARLIER_MESSAGES))))
         user = build_notes_input(c["stream"], rows[-1]["thread_name"], rows, dict(prev) if prev else None, voices,
-                                 dict(cont) if cont else None, catalog.prompt_block(s), logged)
+                                 dict(cont) if cont else None, catalog.prompt_block(s), logged, earlier)
         try:
             res = backend.classify(user)
             err, out = res.error, res.result

@@ -46,7 +46,7 @@ class FakeBackend:
         self.prompts.append(prompt)
         if self.error:
             return ClassifyResult(None, {}, 1, self.name, self.error)
-        dets = [Detection(event_ref=r, intent_type="commitment", owner="me", quote="q", interpreted_intent=f"intent {r}",
+        dets = [Detection(event_ref=r, intent_type="research_question", owner="me", quote="q", interpreted_intent=f"intent {r}",
                           ai_can_help="fully", action="add_todo", action_summary="Add a to-do", tools_needed=["reminders"], agent_prompt="p",
                           urgency="today", confidence=0.8) for r in self.refs]
         return ClassifyResult(WindowResult(detections=dets), {"input_tokens": 10, "output_tokens": 5}, 1, self.name)

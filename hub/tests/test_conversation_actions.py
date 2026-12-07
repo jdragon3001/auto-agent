@@ -51,12 +51,14 @@ def test_what_was_logged_live_is_not_logged_again(tmp_path):
     s, c, w = setup(tmp_path)
     end = talk(s, T0, 10)
     c.assign()
-    wonder = det(1)
+    wonder, unsure = det(1), det(2)
     wonder.intent_type, wonder.action_summary = "research_question", "Research how airlines price last-minute seats"
+    unsure.intent_type, unsure.action_summary, unsure.confidence = "research_question", "Research Jan 4 venues", 0.5
     tid = s.query("select thread_id from events limit 1")[0][0]
-    Classifier(s, Scripted(WindowResult(detections=[wonder]))).classify_window(tid, s.pending_events(tid, 5), now=T0 + 60)
+    Classifier(s, Scripted(WindowResult(detections=[wonder, unsure]))).classify_window(tid, s.pending_events(tid, 5), now=T0 + 60)
     c.tick(now=end + 11 * MIN)
-    assert "ALREADY LOGGED from this conversation" in w.calls[-1] and "airlines price" in w.calls[-1]
+    assert "ALREADY ON HIS LIST" in w.calls[-1] and "airlines price" in w.calls[-1]
+    assert "Jan 4 venues" not in w.calls[-1]      # a live guess too weak to become an action doesn't block the full read
 
 
 def test_tv_audio_gets_no_actions(tmp_path):
@@ -90,3 +92,48 @@ def test_dashboard_lists_and_decides_the_catalog(tmp_path):
     assert app.post("/api/catalog", headers=h, json={"type": "action", "name": "send_password", "status": "approved"}).status_code == 200
     assert {e["name"]: e for e in app.get("/api/catalog", headers=h).json()}["send_password"]["status"] == "approved"
     assert app.post("/api/catalog", headers=h, json={"type": "kind", "name": "x", "status": "approved"}).status_code == 422
+
+
+class NeverSplit:
+    """Subject checker that must not be asked: message threads aren't cut by subject."""
+    def classify(self, prompt):
+        raise AssertionError("message threads aren't split by subject")
+
+
+def text(s, i, ts, who, body, thread="imessage:+1555", name="Sam"):
+    from autoagent.models import Event
+    s.add_events([Event(source="imessage", external_id=f"m{i}", thread_id=thread, thread_name=name,
+                        speaker=who, text=body, ts=ts)])
+    s.execute("update events set received_at=? where external_id=?", (ts + 2, f"m{i}"))
+
+
+def test_text_messages_go_through_the_same_steps_as_speech(tmp_path):
+    from autoagent.models import WindowResult
+    from autoagent.worker import Classifier
+    from test_tasks import Scripted, det
+    s = Store(tmp_path / "a.db")
+    w = Writer(actions=[act(T0 - 120 * MIN, "todo", "Send Sam the deck", area="Acme")])
+    c = Conversations(s, w.factory, Speakers(s, no_audio, tmp_path / "audio"), Segmenter(s, NeverSplit))
+    text(s, 1, T0 - 120 * MIN, "Sam", "can you send me the deck tonight")
+    c.tick(now=T0 - 100 * MIN)                     # quiet for 20 minutes: that exchange is over
+    assert [t["title"] for t in s.list_tasks("open")] == ["Send Sam the deck"]
+
+    text(s, 2, T0, "me", "Think about all acme meeting if that would be helpful")
+    text(s, 3, T0 + MIN, "Sam", "jan 4?")
+    # read live: only research is logged then, even from messages
+    later = det(3)
+    later.intent_type = "scheduling"
+    Classifier(s, Scripted(WindowResult(detections=[later]))).classify_window(
+        "imessage:+1555", s.pending_events("imessage:+1555", 5), now=T0 + 2 * MIN)
+    assert s.query("select count(*) from detections where intent_type=?", ("scheduling",))[0][0] == 0
+
+    w.actions = [act(T0 + MIN, "calendar_hold", "Hold Jan 4 for an all-Acme meeting", area="Acme")]
+    c.tick(now=T0 + 5 * MIN)
+    assert len(w.calls) == 1                       # still inside the quiet window
+    c.tick(now=T0 + 12 * MIN)                      # 9 words is enough: every typed message was meant
+    prompt = w.calls[-1]
+    assert "Text messages with Sam" in prompt
+    assert "EARLIER IN THE THREAD" in prompt and "can you send me the deck tonight" in prompt
+    assert "ALREADY ON HIS LIST" in prompt and "Send Sam the deck" in prompt
+    assert prompt.index("TRANSCRIPT:") < prompt.index("jan 4?") and prompt.index("TRANSCRIPT:") > prompt.index("deck tonight")
+    assert sorted(t["action"] for t in s.list_tasks("open")) == ["calendar_hold", "todo"]

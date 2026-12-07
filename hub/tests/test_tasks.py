@@ -12,7 +12,7 @@ def ev(i, text, thread="imessage:dana", speaker="Dana", ts=None):
 
 
 def det(ref, kws=("PS5", "Xbox")):
-    return Detection(event_ref=ref, intent_type="request_to_other", owner="me", quote="look for ps5",
+    return Detection(event_ref=ref, intent_type="research_question", owner="me", quote="look for ps5",
                      interpreted_intent="Jack needs to look for the PS5 or Xbox for Dana", ai_can_help="no",
                      action="add_todo", action_summary="Add a to-do to look for the PS5 or Xbox", tools_needed=[], agent_prompt="", urgency="today", confidence=0.8,
                      watch_keywords=list(kws))
