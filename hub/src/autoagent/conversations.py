@@ -42,7 +42,10 @@ NOTES_TIMEOUT_S = 900
 
 def stream_of(thread_id: str) -> str:
     """Room threads are per day; one room conversation can run past midnight."""
-    return "room" if thread_id.startswith("room:") else thread_id
+    for place in ("room", "phone_room"):
+        if thread_id.startswith(place + ":"):
+            return place
+    return thread_id
 
 
 def words(text: str) -> int:
@@ -87,6 +90,9 @@ What to write
 
 
 def source_line(stream: str, thread_name: str | None) -> str:
+    if stream == "phone_room":
+        return (f"{OWNER_NAME}'s iPhone microphone, in a different room from his Mac. Speakers are not separated: "
+                f"every line says 'mic' and may be {OWNER_NAME} or anyone nearby.")
     if stream == "room":
         return ("Room microphones (iPhone and Mac merged). Speakers are not separated: every line says 'mic' "
                 f"and may be {OWNER_NAME} or anyone nearby.")
@@ -267,6 +273,8 @@ class Conversations:
     def _label(self, c) -> str:
         if c["stream"] == "room":
             return "Room"
+        if c["stream"] == "phone_room":
+            return "iPhone, away from the Mac"
         r = self.store.query("select thread_name from events where conversation_id=? limit 1", (c["id"],))
         return (r[0]["thread_name"] if r else None) or "Call"
 

@@ -255,9 +255,36 @@ class Store:
                 )
                 if cur.rowcount:
                     n += 1
+                    if e.source == "phone_mic" and e.thread_id.startswith("room:") and not self._phone_with_mac(cur.lastrowid):
+                        continue  # the phone is in another room: its words are their own conversation
                     if e.source in room.ROOM_SOURCES:
                         self._dedupe_room(cur.lastrowid)
             return n
+
+    def _phone_with_mac(self, event_id: int) -> bool:
+        """Place a new phone phrase: in the shared room thread (True), or, when the phone is
+        hearing a different conversation than the Mac, in the phone's own thread (False)."""
+        e = self.conn.execute("select id, ts from events where id=?", (event_id,)).fetchone()
+        since = e["ts"] - room.PLACE_WINDOW_S
+        lines = self.conn.execute(
+            """select id, source, text, ts, thread_id from events where source in ('phone_mic','mac_mic')
+               and ts between ? and ? and coalesce(skip,'') != 'to_agent'""", (since, e["ts"])).fetchall()
+        verdict = room.together([(r["ts"], r["text"]) for r in lines if r["source"] == "phone_mic"],
+                                [(r["ts"], r["text"]) for r in lines if r["source"] == "mac_mic"])
+        if verdict is None:  # no evidence: the phone stays where its last words went
+            last = self.conn.execute("""select thread_id from events where source='phone_mic' and id != ?
+                                        and ts between ? and ? order by ts desc limit 1""",
+                                     (event_id, e["ts"] - 15 * 60, e["ts"])).fetchone()
+            verdict = not (last and last["thread_id"].startswith("phone_room:"))
+        if verdict:
+            return True
+        # also move the phone's recent words that were heard only by the phone: they started this conversation
+        moved = [r["id"] for r in lines if r["source"] == "phone_mic" and r["thread_id"].startswith("room:")]
+        for i in moved + [event_id]:
+            ts = self.conn.execute("select ts from events where id=?", (i,)).fetchone()["ts"]
+            self.conn.execute("""update events set thread_id=?, thread_name=?, conversation_id=null
+                                 where id=? and dup_of is null""", (room.away_thread(ts), room.AWAY_THREAD_NAME, i))
+        return False
 
     def _dedupe_room(self, event_id: int) -> None:
         e = self.conn.execute("select id, source, thread_id, text, ts, run_id from events where id=?",

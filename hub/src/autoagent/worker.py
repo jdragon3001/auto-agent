@@ -13,7 +13,7 @@ from autoagent.store import Store
 
 log = logging.getLogger("autoagent.worker")
 
-SPEECH_SOURCES = {"phone_mic", "mac_mic", "call_transcript", "room"}  # thread prefixes
+SPEECH_SOURCES = {"phone_mic", "mac_mic", "call_transcript", "room", "phone_room"}  # thread prefixes
 
 
 @dataclass
@@ -33,7 +33,7 @@ TYPED_POLICY = WindowPolicy(debounce_s=5, max_new=6, context_items=6, context_sp
 
 def policy_for(thread_id: str) -> WindowPolicy:
     src = thread_id.split(":", 1)[0]
-    if src == "room":
+    if src in ("room", "phone_room"):
         return ROOM_POLICY
     if src in SPEECH_SOURCES:
         return SPEECH_POLICY
