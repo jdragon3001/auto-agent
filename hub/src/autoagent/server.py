@@ -89,6 +89,7 @@ class TaskUpdate(BaseModel):
 
 class RatingIn(BaseModel):
     rating: Literal["want", "dont_want"] | None
+    note: str = Field(default="", max_length=2000)
 
 
 class TopicStateIn(BaseModel):
@@ -171,8 +172,8 @@ def create_app(store: Store, token: str) -> FastAPI:
         return {"phone_call": phone_call(store.devices())}
 
     @app.get("/api/detections", dependencies=[Depends(auth)])
-    def detections(limit: int = Query(200, le=2000), min_conf: float = 0.0):
-        return store.list_detections(limit, min_conf)
+    def detections(limit: int = Query(200, le=2000), min_conf: float = 0.0, untasked: bool = False):
+        return store.list_detections(limit, min_conf, untasked)
 
     @app.post("/api/detections/{det_id}/label", dependencies=[Depends(auth)])
     def label(det_id: int, body: LabelIn):
@@ -200,7 +201,7 @@ def create_app(store: Store, token: str) -> FastAPI:
         """Would Jack want the AI to take this action? Used to decide which actions to build."""
         if not store.query("select 1 from tasks where id=?", (task_id,)):
             raise HTTPException(404)
-        store.execute("update tasks set rating=? where id=?", (body.rating, task_id))
+        store.execute("update tasks set rating=?, rating_note=? where id=?", (body.rating, body.note, task_id))
         return {"ok": True}
 
     @app.get("/api/topics", dependencies=[Depends(auth)])

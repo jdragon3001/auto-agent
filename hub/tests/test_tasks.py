@@ -138,3 +138,26 @@ def test_actions_are_open_ended_and_rated(tmp_path):
     assert c.post(f"/api/tasks/{t['id']}/rate", headers=h, json={"rating": "want"}).status_code == 200
     assert c.get("/api/actions/summary", headers=h).json() == [{"action": "compare_console_prices", "n": 1, "want": 1, "dont_want": 0}]
     assert c.post(f"/api/tasks/{t['id']}/rate", headers=h, json={"rating": "maybe"}).status_code == 422
+
+
+def test_an_action_carries_what_the_ai_understood_and_jacks_notes(tmp_path):
+    from fastapi.testclient import TestClient
+
+    from autoagent.server import create_app
+    s = Store(tmp_path / "a.db")
+    s.add_events([ev(1, "Can u look for ps5 or Xbox"), ev(2, "lol nice")])
+    chatter = det(2)
+    chatter.action, chatter.confidence = "none", 0.6
+    Classifier(s, Scripted(WindowResult(detections=[det(1), chatter]))).classify_window(
+        "imessage:dana", s.pending_events("imessage:dana", 5), now=2000)
+    c, h = TestClient(create_app(s, "tok")), {"Authorization": "Bearer tok"}
+    t = c.get("/api/tasks?status=open", headers=h).json()[0]
+    assert c.post(f"/api/tasks/{t['id']}/rate", headers=h, json={"rating": "dont_want", "note": "I'd just do it myself"}).status_code == 200
+    assert c.post(f"/api/detections/{t['detection_id']}/label", headers=h, json={"verdict": "partly", "note": "Xbox was a joke"}).status_code == 200
+    t = c.get("/api/tasks?status=open", headers=h).json()[0]
+    assert (t["rating"], t["rating_note"]) == ("dont_want", "I'd just do it myself")
+    assert (t["verdict"], t["label_note"]) == ("partly", "Xbox was a joke")
+    assert t["det_data"]["interpreted_intent"].startswith("Jack needs to look")
+    # what was noticed but never became an action is listed apart from the actions
+    rest = c.get("/api/detections?untasked=true", headers=h).json()
+    assert [r["event_text"] for r in rest] == ["lol nice"]

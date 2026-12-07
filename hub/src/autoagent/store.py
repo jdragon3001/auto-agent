@@ -16,6 +16,10 @@ DEFAULT_DB = Path.home() / ".autoagent" / "autoagent.db"
 TASK_MIN_CONFIDENCE = 0.6  # detections below this stay in the activity log but don't become tasks
 MAX_ATTEMPTS = 3  # after this many failed classifier runs, an event is given up on (no infinite paid retries)
 
+# Jack's latest "did the AI hear this right?" verdict on a detection `d`, and his note on it.
+LATEST_LABEL = """(select verdict from labels l where l.detection_id=d.id order by l.id desc limit 1) as verdict,
+                  (select note from labels l where l.detection_id=d.id order by l.id desc limit 1) as label_note"""
+
 SCHEMA = """
 create table if not exists events (
     id integer primary key,
@@ -239,7 +243,7 @@ class Store:
         if "dup_of" not in cols:  # set when another microphone already delivered the same words
             self.conn.execute("alter table events add column dup_of integer")
         tcols = {r[1] for r in self.conn.execute("pragma table_info(tasks)")}
-        for col in ("action", "action_summary", "agent_prompt", "rating", "topic_id"):  # actions: what the AI would do, and Jack's verdict
+        for col in ("action", "action_summary", "agent_prompt", "rating", "topic_id", "rating_note"):  # actions: what the AI would do, and Jack's verdict
             if tcols and col not in tcols:
                 self.conn.execute(f"alter table tasks add column {col} text")
         if tcols and "action" not in tcols:
@@ -424,13 +428,13 @@ class Store:
                          d.action, d.action_summary, d.agent_prompt),
                     )
 
-    def list_detections(self, limit: int = 200, min_conf: float = 0.0) -> list[dict]:
+    def list_detections(self, limit: int = 200, min_conf: float = 0.0, untasked: bool = False) -> list[dict]:
+        """Detections, newest first. `untasked`: only those that did not become an action."""
         with self._lock:
             rows = self.conn.execute(
-                """select d.*, e.text as event_text, e.speaker, e.thread_name, e.source, e.ts as event_ts,
-                          (select verdict from labels l where l.detection_id=d.id order by l.id desc limit 1) as verdict
+                f"""select d.*, e.text as event_text, e.speaker, e.thread_name, e.source, e.ts as event_ts, {LATEST_LABEL}
                    from detections d join events e on e.id=d.event_id
-                   where d.confidence >= ?
+                   where d.confidence >= ? {"and not exists (select 1 from tasks t where t.detection_id=d.id)" if untasked else ""}
                    order by d.id desc limit ?""",
                 (min_conf, limit),
             ).fetchall()
@@ -607,8 +611,8 @@ class Store:
             return cur.rowcount == 1
 
     def list_tasks(self, status: str | None = None, limit: int = 200) -> list[dict]:
-        sql = """select t.*, e.text as source_text, e.speaker as source_speaker, e.source as source, e.ts as source_ts,
-                        re.text as resolved_text
+        sql = f"""select t.*, e.text as source_text, e.speaker as source_speaker, e.source as source, e.ts as source_ts,
+                        re.text as resolved_text, d.data as det_data, {LATEST_LABEL}
                  from tasks t join detections d on d.id=t.detection_id join events e on e.id=d.event_id
                  left join events re on re.id=t.resolved_event_id"""
         args: list = []
@@ -621,6 +625,7 @@ class Store:
         for r in self.query(sql, args):
             item = dict(r)
             item["watch"], item["people"] = json.loads(item["watch"]), json.loads(item["people"])
+            item["det_data"] = json.loads(item["det_data"])
             out.append(item)
         return out
 

@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>autoagent · activity log</title>
+<title>autoagent</title>
 <style>
   :root { --bg:#0f1115; --card:#181b22; --text:#e7e9ee; --muted:#8a91a1; --line:#262a34;
           --acc:#7aa2ff; --ok:#3fb950; --bad:#f85149; --mid:#d29922; }
@@ -64,7 +64,7 @@
 <body>
 <header>
   <h1>autoagent</h1>
-  <div class="tabs"><button data-tab="convs" class="on">Conversations</button><button data-tab="topics">Topics</button><button data-tab="log">Activity log</button><button data-tab="tasks">Actions</button><button data-tab="feed">Raw feed</button></div>
+  <div class="tabs"><button data-tab="convs" class="on">Conversations</button><button data-tab="topics">Topics</button><button data-tab="tasks">Actions</button><button data-tab="feed">Raw feed</button></div>
   <div class="filters">
     <label class="muted">min confidence <select id="minconf"><option>0</option><option>0.3</option><option selected>0.5</option><option>0.7</option></select></label>
     <input id="q" placeholder="filter text…">
@@ -73,7 +73,6 @@
 </header>
 <main>
   <section class="stats" id="stats"></section>
-  <section id="log" hidden></section>
   <section id="convs"></section>
   <section id="convsettings" hidden></section>
   <section id="topics" hidden></section>
@@ -125,32 +124,42 @@ async function loadStats() {
     el("div", { class: "stat" }, el("span", {}, "events by source"), bars(s.events_by_source)));
 }
 
-async function loadLog() {
+// "Did the AI hear you right?": the verdict on one detection, with an optional note on why.
+function heardRight(detId, verdict, note) {
+  const why = el("input", { placeholder: "note (optional): what it got wrong or right", value: note || "", style: "flex:1;min-width:220px" });
+  let cur = verdict;
+  const send = v => api(`/api/detections/${detId}/label`, { method: "POST", body: JSON.stringify({ verdict: v, note: why.value || null }) });
+  const btns = ["correct", "partly", "wrong"].map(v => el("button", {
+    class: v + (verdict === v ? " sel" : ""),
+    onclick: async (ev) => { cur = v; await send(v);
+      btns.forEach(b => b.classList.remove("sel")); ev.target.classList.add("sel"); }
+  }, v === "correct" ? "✓ heard right" : v === "wrong" ? "✗ noise" : "~ partly"));
+  why.addEventListener("change", () => cur && send(cur));
+  return el("div", { class: "actions row2" }, ...btns, why);
+}
+
+// What the AI understood from one message: shown inside an action, or on its own when it made no action.
+function understood(detId, d, fullText, verdict, note) {
+  return [
+    el("div", { class: "meta" }, el("span", { class: "pill" }, d.intent_type), el("span", {}, `conf ${d.confidence.toFixed(2)}`),
+      el("span", {}, `owner ${d.owner}`), el("span", {}, `urgency ${d.urgency}`), el("span", {}, `tools: ${d.tools_needed.join(", ") || "none"}`)),
+    el("div", { class: "intent" }, d.interpreted_intent),
+    el("div", { class: "muted" }, "full message: " + fullText.slice(0, 600)),
+    briefDetails(detId),
+    el("div", { class: "muted", style: "margin-top:8px" }, "Did it hear you right?"),
+    heardRight(detId, verdict, note)];
+}
+
+async function loadNoticed(box) {
   const minc = parseFloat(document.getElementById("minconf").value);
   const q = document.getElementById("q").value.toLowerCase();
-  const rows = await api(`/api/detections?limit=500&min_conf=${minc}`);
-  const box = document.getElementById("log"); box.replaceChildren();
-  const shown = rows.filter(r => !q || JSON.stringify(r).toLowerCase().includes(q));
-  if (!shown.length) box.append(el("p", { class: "muted" }, "No detections yet."));
-  for (const r of shown) {
-    const d = r.data;
-    const btns = ["correct", "partly", "wrong"].map(v => el("button", {
-      class: v + (r.verdict === v ? " sel" : ""),
-      onclick: async (ev) => { await api(`/api/detections/${r.id}/label`, { method: "POST", body: JSON.stringify({ verdict: v }) });
-        ev.target.parentNode.querySelectorAll("button").forEach(b => b.classList.remove("sel")); ev.target.classList.add("sel"); }
-    }, v === "correct" ? "✓ right" : v === "wrong" ? "✗ noise" : "~ partly"));
-    box.append(el("div", { class: "card" + (d.confidence < 0.5 ? " low" : "") },
-      el("div", { class: "meta" }, el("span", {}, fmt(r.event_ts)), el("span", { class: "pill" }, r.source),
-        el("span", {}, r.thread_name || ""), el("span", { class: "pill" }, d.intent_type), el("span", { class: "pill" }, "→ " + d.action),
-        el("span", {}, `conf ${d.confidence.toFixed(2)}`), el("span", {}, `owner ${d.owner}`)),
-      el("div", { class: "quote" }, `${r.speaker}: “${d.quote}”`),
-      el("div", { class: "intent" }, d.interpreted_intent),
-      el("div", { class: "meta" }, `AI can help: ${d.ai_can_help} · urgency ${d.urgency} · tools: ${d.tools_needed.join(", ") || "none"}`),
-      d.agent_prompt ? el("details", {}, el("summary", {}, "agent prompt it would run"), el("pre", {}, d.agent_prompt)) : null,
-      briefDetails(r.id),
-      el("div", { class: "meta" }, "full message: " + r.event_text.slice(0, 400)),
-      el("div", { class: "actions" }, ...btns)));
-  }
+  const rows = (await api(`/api/detections?limit=300&min_conf=${minc}&untasked=true`)).filter(r => !q || JSON.stringify(r).toLowerCase().includes(q));
+  box.replaceChildren(...(rows.length ? [] : [el("p", { class: "muted" }, "Nothing here.")]));
+  for (const r of rows) box.append(el("div", { class: "card" + (r.data.confidence < 0.5 ? " low" : "") },
+    el("div", { class: "meta" }, el("span", {}, fmt(r.event_ts)), el("span", { class: "pill" }, r.source), el("span", {}, r.thread_name || ""),
+      el("span", { class: "pill" }, "→ " + r.data.action)),
+    el("div", { class: "quote" }, `${r.speaker}: “${r.data.quote}”`),
+    ...understood(r.id, r.data, r.event_text, r.verdict, r.label_note)));
 }
 
 function briefDetails(detId) {
@@ -194,15 +203,24 @@ async function loadTasks() {
     box.append(el("details", {}, el("summary", {}, `Kinds of actions (${kinds.length})`), tbl));
   }
   box.append(el("h3", {}, `Open (${open.length}): would you want the AI to do this?`));
+  // 👍/👎 plus a note on why: the note is kept with the rating, saved when the box loses focus.
+  const wantIt = t => {
+    const why = el("input", { placeholder: "why? (optional)", value: t.rating_note || "", style: "flex:1;min-width:200px" });
+    why.addEventListener("change", () => api(`/api/tasks/${t.id}/rate`, { method: "POST", body: JSON.stringify({ rating: t.rating, note: why.value }) }));
+    const r = (v, label) => el("button", { class: t.rating === v ? "on" : "",
+      onclick: () => post(`/api/tasks/${t.id}/rate`, { rating: t.rating === v ? null : v, note: why.value }) }, label);
+    return [r("want", "👍 want this"), r("dont_want", "👎 don't want"), why];
+  };
   for (const t of open.filter(keep)) box.append(el("div", { class: "card" },
     el("div", { class: "meta" }, el("span", { class: "pill" }, name(t.action)), el("span", {}, fmt(t.created_at)), el("span", {}, t.thread_name || ""),
-      t.owner && t.owner !== "me" ? el("span", {}, "owed by " + t.owner) : null),
+      t.owner && t.owner !== "me" ? el("span", {}, "owed by " + t.owner) : null,
+      t.verdict ? el("span", {}, t.verdict === "correct" ? "heard ✓" : t.verdict === "wrong" ? "heard ✗" : "heard ~") : null),
     el("div", { class: "intent" }, t.action_summary || t.title),
-    t.action_summary ? el("div", { class: "muted" }, t.title) : null,
     el("div", { class: "quote" }, `${t.source_speaker}: “${t.source_text.slice(0, 300)}”`),
-    t.agent_prompt ? el("details", {}, el("summary", {}, "what the agent would be told"), el("div", { class: "muted pre" }, t.agent_prompt)) : null,
-    el("div", { class: "actions" }, rate(t, "want", "👍 want this"), rate(t, "dont_want", "👎 don't want"),
-      status(t, "done", "✓ already done"), status(t, "dismissed", "✗ dismiss"))));
+    el("div", { class: "actions row2" }, ...wantIt(t), status(t, "done", "✓ already done"), status(t, "dismissed", "✗ dismiss")),
+    el("details", {}, el("summary", {}, "why the AI flagged this"),
+      ...understood(t.detection_id, t.det_data, t.source_text, t.verdict, t.label_note),
+      t.agent_prompt ? el("details", {}, el("summary", {}, "what the agent would be told"), el("div", { class: "muted pre" }, t.agent_prompt)) : null)));
   box.append(el("h3", {}, `Done automatically or by you (${done.length})`));
   for (const t of done.filter(keep)) box.append(el("div", { class: "card" },
     el("div", { class: "meta" }, el("span", {}, "done " + fmt(t.resolved_at)), el("span", { class: "pill" }, "by " + t.resolved_by), el("span", {}, t.thread_name || "")),
@@ -213,6 +231,9 @@ async function loadTasks() {
   if (dismissed.length) box.append(el("details", {}, el("summary", {}, `Dismissed (${dismissed.length})`),
     ...dismissed.filter(keep).map(t => el("div", { class: "card low" }, el("div", {}, t.action_summary || t.title),
       el("div", { class: "actions" }, rate(t, "want", "👍"), rate(t, "dont_want", "👎"), status(t, "open", "↺ reopen"))))));
+  const noticed = el("div");
+  box.append(el("details", { ontoggle: e => e.target.open && loadNoticed(noticed) },
+    el("summary", {}, "Noticed but not made into an action"), noticed));
 }
 
 async function loadTopics() {
@@ -396,20 +417,21 @@ async function toggleSettings() {
 
 let tab = "convs";
 async function refresh() {
-  try { document.getElementById("err").textContent = ""; await loadStats(); tab === "convs" ? await loadConvs() : tab === "log" ? await loadLog() : tab === "tasks" ? await loadTasks() : tab === "topics" ? await loadTopics() : await loadFeed(); }
+  try { document.getElementById("err").textContent = ""; await loadStats(); tab === "convs" ? await loadConvs() : tab === "tasks" ? await loadTasks() : tab === "topics" ? await loadTopics() : await loadFeed(); }
   catch (e) { document.getElementById("err").textContent = TOKEN ? e.message : "Open the link printed by `autoagent serve` (it carries the token)."; }
 }
 document.querySelectorAll(".tabs button").forEach(b => b.addEventListener("click", () => {
   tab = b.dataset.tab; document.querySelectorAll(".tabs button").forEach(x => x.classList.toggle("on", x === b));
-  for (const id of ["convs", "topics", "log", "tasks", "feed"]) document.getElementById(id).hidden = tab !== id;
+  for (const id of ["convs", "topics", "tasks", "feed"]) document.getElementById(id).hidden = tab !== id;
   if (tab !== "convs") document.getElementById("convsettings").hidden = true;
   refresh();
 }));
 document.getElementById("minconf").addEventListener("change", refresh);
-document.getElementById("q").addEventListener("input", () => tab === "convs" ? loadConvs() : tab === "tasks" ? loadTasks() : tab === "topics" ? loadTopics() : loadLog());
-// Don't redraw under someone typing (a grade's "why", the prompt editor) or reading a transcript.
+document.getElementById("q").addEventListener("input", () => tab === "convs" ? loadConvs() : tab === "tasks" ? loadTasks() : tab === "topics" ? loadTopics() : null);
+// Don't redraw under someone typing (a grade's "why", the prompt editor), reading a transcript or an opened action.
 refresh(); setInterval(() => { const a = document.activeElement;
-  if (!document.hidden && !a?.closest?.(".actions") && !["TEXTAREA", "INPUT", "SELECT"].includes(a?.tagName) && !(tab === "convs" && openConv)) refresh(); }, 15000);
+  if (!document.hidden && !a?.closest?.(".actions") && !["TEXTAREA", "INPUT", "SELECT"].includes(a?.tagName) && !(tab === "convs" && openConv)
+    && !(tab === "tasks" && document.querySelector("#tasks details[open]"))) refresh(); }, 15000);
 </script>
 </body>
 </html>
