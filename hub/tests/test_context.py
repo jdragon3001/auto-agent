@@ -185,3 +185,11 @@ def test_not_actionable_verdict_dismisses_task(world):
     det_id = _detect(s)
     brief_for(s, FakeRunner(verdict="not_actionable"), det_id)
     assert s.query("select status from tasks where detection_id=?", (det_id,))[0]["status"] == "dismissed"
+
+
+def test_an_action_from_a_whole_conversation_is_not_waved_off_as_chatter(world):
+    s, _ = world
+    det_id = _detect(s)
+    s.execute("update tasks set conversation_id=7 where detection_id=?", (det_id,))
+    brief_for(s, FakeRunner(verdict="not_actionable"), det_id)
+    assert s.query("select status from tasks where detection_id=?", (det_id,))[0]["status"] == "open"

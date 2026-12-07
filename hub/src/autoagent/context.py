@@ -218,11 +218,13 @@ def brief_for(store: Store, runner: ContextRunner, det_id: int, fallback: Contex
     status = "done" if "brief" in res else "error"
     b = res.get("brief")
     if b:
-        task = store.query("select id from tasks where detection_id=?", (det_id,))
+        task = store.query("select id, conversation_id from tasks where detection_id=?", (det_id,))
         if task and b.get("verdict") == "already_done":
             store.resolve_task(task[0]["id"], "context_agent", outcome=b["resolved_intent"],
                                evidence="; ".join(f["fact"] for f in b["key_facts"][:2]))
-        elif task and b.get("verdict") in ("not_actionable", "not_for_owner"):
+        # an action pulled from a whole conversation was judged with more context than this window
+        # shows, so this check may close it as done but never wave it off as chatter
+        elif task and task[0]["conversation_id"] is None and b.get("verdict") in ("not_actionable", "not_for_owner"):
             store.resolve_task(task[0]["id"], "context_agent", status="dismissed",
                                outcome=f"{b['verdict']}: {b['resolved_intent']}")
     meta = {k: v for k, v in res.items() if k != "brief"}
