@@ -116,8 +116,8 @@ public final class LiveTranscriber: @unchecked Sendable {
     public func append(_ buffer: AVAudioPCMBuffer, capturedAt: Date? = nil) {
         lock.lock(); defer { lock.unlock() }
         guard let continuation = inputContinuation, let target = analyzerFormat else { return }
-        let time = capturedAt.map { position(of: buffer, capturedAt: $0) }
         if buffer.format == target {
+            let time = capturedAt.map { position(of: buffer, capturedAt: $0) }
             if case .dropped = continuation.yield(AnalyzerInput(buffer: buffer, bufferStartTime: time)) { droppedBuffers += 1 }
             return
         }
@@ -138,7 +138,10 @@ public final class LiveTranscriber: @unchecked Sendable {
             return buffer
         }
         if status == .error || err != nil { onError("convert: \(String(describing: err))"); return }
-        if out.frameLength > 0, case .dropped = continuation.yield(AnalyzerInput(buffer: out, bufferStartTime: time)) { droppedBuffers += 1 }
+        guard out.frameLength > 0 else { return }
+        // timed by the converted audio actually handed over, so consecutive buffers never overlap
+        let time = capturedAt.map { position(of: out, capturedAt: $0) }
+        if case .dropped = continuation.yield(AnalyzerInput(buffer: out, bufferStartTime: time)) { droppedBuffers += 1 }
     }
 
     /// Where a buffer sits on the analyzer's timeline. Consecutive buffers follow on sample-exactly;
@@ -149,8 +152,11 @@ public final class LiveTranscriber: @unchecked Sendable {
         let wall = capturedAt.timeIntervalSince(sessionStart)
         var at = nextAt ?? wall
         if abs(wall - at) > 0.25 { at = max(wall, nextAt ?? wall) }
-        nextAt = at + Double(buffer.frameLength) / buffer.format.sampleRate
-        return CMTime(seconds: at, preferredTimescale: 48_000)
+        let rate = buffer.format.sampleRate
+        let start = CMTime(value: CMTimeValue((at * rate).rounded()), timescale: CMTimeScale(rate))
+        // the next buffer starts exactly where this one ends, in whole samples (no rounding overlap)
+        nextAt = Double(start.value + CMTimeValue(buffer.frameLength)) / rate
+        return start
     }
 
     /// Flush pending speech into final results and stop.
