@@ -226,6 +226,19 @@ func builtInMic() -> AudioDeviceID? {
     return nil
 }
 
+/// The Mac mic's recent audio, kept briefly so the hub can tell speakers apart (see RollingAudio).
+let roomAudio = RollingAudio(dir: FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".autoagent/audio/mac"))
+
+extension MicRoute {
+    /// Audio worth keeping for speaker separation: the room, or an iPhone call the Mac overhears.
+    var keepsAudio: Bool {
+        switch self {
+        case .room, .phoneCall: return true
+        case .muted, .off: return false
+        }
+    }
+}
+
 final class RoomMic: @unchecked Sendable {
     private let lock = NSLock()
     private var voice = AgentVoiceLog()
@@ -257,7 +270,11 @@ final class RoomMic: @unchecked Sendable {
         }
         let fmt = input.outputFormat(forBus: 0)
         guard fmt.sampleRate > 0 else { await t.stop(); throw TranscriberError.noAudioFormat }
-        input.installTap(onBus: 0, bufferSize: 4096, format: fmt) { buf, _ in t.append(buf) }
+        input.installTap(onBus: 0, bufferSize: 4096, format: fmt) { [weak self] buf, when in
+            let at = captureDate(when)
+            t.append(buf, capturedAt: at)
+            if let self, self.route.keepsAudio { roomAudio.append(buf, capturedAt: at) }
+        }
         do { try e.start() } catch { input.removeTap(onBus: 0); await t.stop(); throw error }
         lock.withLock { engine = e; transcriber = t }
     }
@@ -269,6 +286,7 @@ final class RoomMic: @unchecked Sendable {
         }
         e?.inputNode.removeTap(onBus: 0)
         e?.stop()
+        roomAudio.close()
         await t?.stop()
     }
 
@@ -287,7 +305,8 @@ final class RoomMic: @unchecked Sendable {
         let ms = Int(seg.startedAt.timeIntervalSince1970 * 1000)
         // Said while dictating to an AI (Vowen, Claude, ChatGPT...): keep as context, the hub makes no tasks from it.
         let target = lock.withLock { voice.target(start: seg.startedAt, end: seg.endedAt) }
-        let meta: [String: String]? = target.map { ["to_agent": "true", "agent": $0] }
+        var meta = ["end": String(format: "%.3f", seg.endedAt.timeIntervalSince1970)]
+        if let target { meta["to_agent"] = "true"; meta["agent"] = target }
         let tag = target.map { " [to \($0)]" } ?? ""
         switch route {
         case .room:
@@ -391,6 +410,7 @@ while true {
             log("room mic failed to start: \(error)")
         }
     }
+    if tick % 300 == 0 { roomAudio.prune() }
     tick += 1
     try await Task.sleep(for: .seconds(1))
 }

@@ -325,6 +325,7 @@ async function showConv(id) {
     el("div", { class: "meta" }, el("span", { class: "pill " + c.state }, statusLine({ ...c, notes: cur, closes_at: null })),
       ["noted", "failed", "short"].includes(c.state) ? el("button", { onclick: () => post(`/api/conversations/${id}/rewrite`) }, cur ? "↻ rewrite notes with the current prompt" : "write notes anyway") : null),
     cur ? notesCard(cur) : null,
+    speakersCard(c, post),
     c.actions.length ? el("div", { class: "card" }, el("h4", {}, "Actions the AI logged here"),
       ...c.actions.map(a => el("div", {}, `${a.status === "open" ? "•" : "✓"} ${a.action_summary || a.title}`))) : null,
     c.topics.length ? el("div", { class: "card" }, el("h4", {}, "Topics"), ...c.topics.map(t => el("div", {}, `${t.title}: ${t.status}`))) : null,
@@ -334,14 +335,32 @@ async function showConv(id) {
         el("span", {}, (t.speaker !== "mic" ? t.speaker + ": " : "") + (t.to_agent ? `(${t.to_agent}) ` : "") + t.text)))));
 }
 
+// Who spoke: voices told apart on this Mac. Naming one teaches the hub that person's voice.
+function speakersCard(c, post) {
+  if (!c.speakers || !c.speakers.length) {
+    return c.speakers_error ? el("div", { class: "muted" }, "Speakers not separated: " + c.speakers_error) : null;
+  }
+  const how = sp => sp.named_by === "jack" ? "named by you" : sp.named_by === "dictation" ? "learned from your dictation"
+    : sp.name ? `recognized (${Math.round(sp.score * 100)}% match)` : sp.score ? `closest known voice ${Math.round(sp.score * 100)}%` : "";
+  return el("div", { class: "card" }, el("h4", {}, "Speakers"),
+    el("div", { class: "muted" }, "Told apart by voice on this Mac. Name a voice once and it's recognized from then on; then rewrite the notes."),
+    ...c.speakers.map(sp => {
+      const name = el("input", { placeholder: "who is this?", style: "width:150px" });
+      return el("div", { class: "row2 actions" }, el("b", {}, sp.label), el("span", { class: "muted" }, `${sp.seconds}s · ${how(sp)}`),
+        el("button", { onclick: () => post(`/api/conversations/${c.id}/speakers/${sp.cluster}`, { me: true }) }, "this is me"),
+        name, el("button", { onclick: () => name.value.trim() && post(`/api/conversations/${c.id}/speakers/${sp.cluster}`, { name: name.value }) }, "save name"),
+        sp.name ? el("button", { onclick: () => post(`/api/conversations/${c.id}/speakers/${sp.cluster}`, { name: null }) }, "not them") : null);
+    }));
+}
+
 async function toggleSettings() {
   const box = document.getElementById("convsettings");
   if (!box.hidden) { box.hidden = true; return; }
-  const [p, st] = await Promise.all([api("/api/prompts/notes"), api("/api/settings")]);
+  const [p, st, voices] = await Promise.all([api("/api/prompts/notes"), api("/api/settings"), api("/api/voices")]);
   const ta = el("textarea", {}); ta.value = p.body;
   const note = el("input", { placeholder: "what you changed and why (optional)", style: "flex:1" });
   const msg = el("span", { class: "muted" });
-  const num = (key, label) => { const i = el("input", { type: "number", value: st[key], style: "width:70px" });
+  const num = (key, label) => { const i = el("input", { type: "number", step: "any", value: st[key], style: "width:70px" });
     i.addEventListener("change", async () => { await api("/api/settings", { method: "POST", body: JSON.stringify({ [key]: i.value }) }); msg.textContent = "saved"; });
     return el("label", {}, label + " ", i); };
   const sel = (key, label, opts) => { const s = el("select", {}, ...opts.map(([v, t]) => { const o = el("option", { value: v }, t); if (v === st[key]) o.selected = true; return o; }));
@@ -361,6 +380,11 @@ async function toggleSettings() {
       num("notes_min_words", "no notes below this many words")),
     el("div", { class: "row2" }, sel("notes_model", "notes written by", [["claude-sonnet-5-5", "Sonnet"], ["claude-haiku-5-5", "Haiku"], ["claude-opus-5-5", "Opus"]]),
       sel("research_delivery", "finished research will go to (once actions are on)", [["dashboard_push", "dashboard + phone notification"], ["imessage_self", "iMessage to myself"]])),
+    el("h4", {}, "Known voices"),
+    el("div", { class: "row2" }, num("speaker_match_threshold", "how alike a voice must be to be named (0.3–0.95)")),
+    ...voices.map(v => el("div", { class: "row2" }, el("span", {}, `${v.name}${v.is_me ? " (you)" : ""} · ${v.prints} sample${v.prints === 1 ? "" : "s"}, ${Math.round(v.seconds)}s`),
+      el("button", { onclick: async () => { await api(`/api/voices/${v.id}`, { method: "DELETE" }); box.hidden = true; toggleSettings(); } }, "forget"))),
+    voices.length ? null : el("div", { class: "muted" }, "None yet. Your own voice is learned from your dictation; name others from a conversation."),
     msg));
   box.hidden = false;
 }

@@ -177,6 +177,34 @@ create table if not exists grades (
     unique (subject, subject_id)
 );
 
+-- People whose voices are known, and the voiceprints that identify them.
+create table if not exists voices (
+    id integer primary key,
+    name text not null,
+    is_me integer not null default 0,
+    created_at real not null
+);
+create table if not exists voiceprints (
+    id integer primary key,
+    voice_id integer not null references voices(id) on delete cascade,
+    embedding text not null,               -- JSON unit vector
+    seconds real not null,
+    conversation_id integer,
+    source text not null,                  -- jack (named in the dashboard) | dictation (learned from his dictation)
+    created_at real not null
+);
+-- The voices heard in one conversation; events.speaker_cluster points here.
+create table if not exists conversation_speakers (
+    conversation_id integer not null references conversations(id),
+    cluster text not null,
+    seconds real not null,
+    embedding text not null,
+    voice_id integer references voices(id) on delete set null,
+    score real,                            -- similarity to the matched (or nearest) person
+    named_by text,                         -- auto | jack | dictation
+    primary key (conversation_id, cluster)
+);
+
 create table if not exists settings (
     key text primary key,
     value text not null
@@ -217,6 +245,12 @@ class Store:
         if tcols and "action" not in tcols:
             self.conn.execute("""update tasks set action=(select d.action from detections d where d.id=tasks.detection_id),
                                  agent_prompt=(select json_extract(d.data,'$.agent_prompt') from detections d where d.id=tasks.detection_id)""")
+        if "speaker_cluster" not in cols:
+            self.conn.execute("alter table events add column speaker_cluster text")
+        ccols = {r[1] for r in self.conn.execute("pragma table_info(conversations)")}
+        for col, typ in (("speakers_error", "text"), ("diarized_at", "real")):
+            if col not in ccols:
+                self.conn.execute(f"alter table conversations add column {col} {typ}")
         if "conversation_id" not in cols:
             self.conn.execute("alter table events add column conversation_id integer")
             self.conn.execute("create index if not exists events_conversation on events(conversation_id)")

@@ -11,6 +11,8 @@ SPEC = {
     # below this many words a conversation keeps its transcript but gets no notes
     "notes_min_words": ("120", lambda v: str(min(5000, max(0, int(v))))),
     "notes_model": ("claude-sonnet-5-5", lambda v: _one_of(v, ("claude-sonnet-5-5", "claude-haiku-5-5", "claude-opus-5-5"))),
+    # how alike a voice must sound to a known person's before it is named after them (cosine, 0-1)
+    "speaker_match_threshold": ("0.65", lambda v: str(min(0.95, max(0.3, float(v))))),
     # where finished research will go once actions are switched on (stored now, used later)
     "research_delivery": ("dashboard_push", lambda v: _one_of(v, ("dashboard_push", "imessage_self"))),
 }

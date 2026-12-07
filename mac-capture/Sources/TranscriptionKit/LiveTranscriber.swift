@@ -2,6 +2,7 @@
 // Shared verbatim by the Mac helper and the iPhone capture module.
 
 @preconcurrency import AVFoundation
+import CoreMedia
 import Foundation
 @preconcurrency import Speech
 
@@ -41,6 +42,9 @@ public final class LiveTranscriber: @unchecked Sendable {
     private let onEnded: @Sendable () -> Void
     private var sessionStart = Date()
     private var stopping = false
+    /// Timeline position (seconds after sessionStart) where the next timestamped buffer starts.
+    private var nextAt: Double?
+    private var timestamped = false
     /// Audio buffers dropped because the analyzer fell behind (bounded queue).
     public private(set) var droppedBuffers = 0
 
@@ -75,6 +79,8 @@ public final class LiveTranscriber: @unchecked Sendable {
             self.converter = nil
             self.sessionStart = Date()
             self.stopping = false
+            self.nextAt = nil
+            self.timestamped = false
         }
         let onSegment = self.onSegment
         let onError = self.onError
@@ -84,7 +90,14 @@ public final class LiveTranscriber: @unchecked Sendable {
                 for try await result in transcriber.results where result.isFinal {
                     let text = String(result.text.characters).trimmingCharacters(in: .whitespacesAndNewlines)
                     guard !text.isEmpty else { continue }
-                    // Wall clock, not session start + audio offset: dropped buffers would skew the latter.
+                    let (start, timed) = self?.lock.withLock { (self!.sessionStart, self!.timestamped) } ?? (Date(), false)
+                    if timed, result.range.start.isNumeric, result.range.end.isNumeric {
+                        // buffers carried their capture time, so the result's range is on the wall clock
+                        onSegment(TranscriptSegment(text: text, startedAt: start.addingTimeInterval(result.range.start.seconds),
+                                                    endedAt: start.addingTimeInterval(result.range.end.seconds)))
+                        continue
+                    }
+                    // Untimed audio: wall clock at arrival, not session start + offset (dropped buffers would skew it).
                     let end = Date()
                     let dur = result.range.duration.isNumeric ? result.range.duration.seconds : 0
                     onSegment(TranscriptSegment(text: text, startedAt: end.addingTimeInterval(-dur), endedAt: end))
@@ -97,12 +110,15 @@ public final class LiveTranscriber: @unchecked Sendable {
         try await analyzer.start(inputSequence: stream)
     }
 
-    /// Call from the audio tap with the hardware-format buffer.
-    public func append(_ buffer: AVAudioPCMBuffer) {
+    /// Call from the audio tap with the hardware-format buffer. Pass `capturedAt` (when the buffer's
+    /// first sample was recorded) to get segment times on the wall clock, exact to the audio: they
+    /// then line up with other recordings of the same audio, such as the one used to tell speakers apart.
+    public func append(_ buffer: AVAudioPCMBuffer, capturedAt: Date? = nil) {
         lock.lock(); defer { lock.unlock() }
         guard let continuation = inputContinuation, let target = analyzerFormat else { return }
+        let time = capturedAt.map { position(of: buffer, capturedAt: $0) }
         if buffer.format == target {
-            if case .dropped = continuation.yield(AnalyzerInput(buffer: buffer)) { droppedBuffers += 1 }
+            if case .dropped = continuation.yield(AnalyzerInput(buffer: buffer, bufferStartTime: time)) { droppedBuffers += 1 }
             return
         }
         if converter == nil || converter?.inputFormat != buffer.format {
@@ -122,7 +138,19 @@ public final class LiveTranscriber: @unchecked Sendable {
             return buffer
         }
         if status == .error || err != nil { onError("convert: \(String(describing: err))"); return }
-        if out.frameLength > 0, case .dropped = continuation.yield(AnalyzerInput(buffer: out)) { droppedBuffers += 1 }
+        if out.frameLength > 0, case .dropped = continuation.yield(AnalyzerInput(buffer: out, bufferStartTime: time)) { droppedBuffers += 1 }
+    }
+
+    /// Where a buffer sits on the analyzer's timeline. Consecutive buffers follow on sample-exactly;
+    /// the clock is consulted again only after a real gap (the mic stopped, buffers were lost),
+    /// so host-clock jitter never makes buffers overlap. Caller holds the lock.
+    private func position(of buffer: AVAudioPCMBuffer, capturedAt: Date) -> CMTime {
+        timestamped = true
+        let wall = capturedAt.timeIntervalSince(sessionStart)
+        var at = nextAt ?? wall
+        if abs(wall - at) > 0.25 { at = max(wall, nextAt ?? wall) }
+        nextAt = at + Double(buffer.frameLength) / buffer.format.sampleRate
+        return CMTime(seconds: at, preferredTimescale: 48_000)
     }
 
     /// Flush pending speech into final results and stop.

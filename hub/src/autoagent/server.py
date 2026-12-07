@@ -102,6 +102,11 @@ class GradeIn(BaseModel):
     note: str = Field(default="", max_length=4000)
 
 
+class SpeakerIn(BaseModel):
+    name: str | None = Field(default=None, max_length=80)
+    me: bool = False
+
+
 class PromptIn(BaseModel):
     body: str = Field(min_length=20, max_length=50_000)
     note: str = Field(default="", max_length=500)
@@ -232,6 +237,25 @@ def create_app(store: Store, token: str) -> FastAPI:
     def rewrite(cid: int):
         if not conv.rewrite(cid):
             raise HTTPException(409, "notes are being written or the conversation isn't over yet")
+        return {"ok": True}
+
+    @app.post("/api/conversations/{cid}/speakers/{cluster}", dependencies=[Depends(auth)])
+    def name_speaker(cid: int, cluster: str, body: SpeakerIn):
+        if not conv.speakers.set_name(cid, cluster, body.name, body.me):
+            raise HTTPException(404)
+        conv.speakers.name_voices(cid)  # other voices here may now be told apart from this one
+        return {"ok": True}
+
+    @app.get("/api/voices", dependencies=[Depends(auth)])
+    def voices():
+        return [dict(r) for r in store.query("""select v.id, v.name, v.is_me, count(p.id) prints, coalesce(sum(p.seconds),0) seconds
+                                                 from voices v left join voiceprints p on p.voice_id=v.id group by v.id order by v.is_me desc, v.name""")]
+
+    @app.delete("/api/voices/{vid}", dependencies=[Depends(auth)])
+    def forget_voice(vid: int):
+        store.execute("update conversation_speakers set voice_id=null, named_by=null where voice_id=?", (vid,))
+        store.execute("delete from voiceprints where voice_id=?", (vid,))
+        store.execute("delete from voices where id=?", (vid,))
         return {"ok": True}
 
     @app.post("/api/grades", dependencies=[Depends(auth)])

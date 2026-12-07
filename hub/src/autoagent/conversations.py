@@ -28,6 +28,7 @@ from pydantic import BaseModel, Field
 from autoagent import settings
 from autoagent.classifier import OWNER_NAME, default_backend, spoken_to
 from autoagent.redact import redact
+from autoagent.speakers import Speakers
 from autoagent.store import Store
 
 log = logging.getLogger("autoagent.conversations")
@@ -105,16 +106,24 @@ def source_line(stream: str, thread_name: str | None) -> str:
     return f"{name}. Speakers are not separated."
 
 
-def build_notes_input(stream: str, thread_name: str | None, rows: list, previous: dict | None) -> str:
+VOICES_NOTE = (f"Speakers were told apart by voice on this Mac: names are recognized voices, 'Speaker N' are voices "
+               f"not recognized, and 'mic' lines couldn't be matched to a voice. Voice matching can be wrong, so "
+               f"trust the content when it clearly contradicts a label.")
+
+
+def build_notes_input(stream: str, thread_name: str | None, rows: list, previous: dict | None,
+                      voices: dict[str, dict] | None = None) -> str:
+    voices = voices or {}
     start, end = rows[0]["ts"], rows[-1]["ts"]
-    lines = [f"SOURCE: {source_line(stream, thread_name)}",
+    lines = [f"SOURCE: {source_line(stream, thread_name)}" + (f" {VOICES_NOTE}" if voices else ""),
              f"WHEN: {datetime.fromtimestamp(start).strftime('%A %Y-%m-%d %H:%M')} to "
              f"{datetime.fromtimestamp(end).strftime('%H:%M')} ({max(1, round((end - start) / 60))} min)"]
     if previous:
         gap = round((start - previous["end_ts"]) / 60)
         lines.append(f"EARLIER IN THE SAME PLACE (ended {gap} min before; may be the same people or subject): "
                      f"{previous['title']}: {previous['summary']}")
-    body = [f"[{datetime.fromtimestamp(r['ts']).strftime('%H:%M:%S')}] {r['speaker']}"
+    body = [f"[{datetime.fromtimestamp(r['ts']).strftime('%H:%M:%S')}] "
+            f"{voices[r['speaker_cluster']]['label'] if r['speaker_cluster'] in voices else r['speaker']}"
             f"{spoken_to(r)}: {redact(r['text'])}" for r in rows]
     text = "\n".join(body)
     if len(text) > MAX_TRANSCRIPT_CHARS:
@@ -128,9 +137,10 @@ def _backend(system: str, model: str):
 
 
 class Conversations:
-    def __init__(self, store: Store, backend_factory=_backend):
+    def __init__(self, store: Store, backend_factory=_backend, speakers: Speakers | None = None):
         self.store = store
         self.backend_factory = backend_factory
+        self.speakers = speakers or Speakers(store)
 
     def quiet_s(self) -> float:
         return int(settings.get(self.store, "notes_quiet_minutes")) * 60
@@ -192,7 +202,7 @@ class Conversations:
     # --- notes ---------------------------------------------------------------------------
 
     def transcript(self, cid: int) -> list:
-        return self.store.query("""select id, thread_id, thread_name, source, speaker, text, ts, skip, meta from events
+        return self.store.query("""select id, thread_id, thread_name, source, speaker, text, ts, skip, meta, speaker_cluster from events
                                    where conversation_id=? and dup_of is null order by ts, id""", (cid,))
 
     def write_next(self, now: float) -> int | None:
@@ -212,6 +222,11 @@ class Conversations:
             s.execute("update conversations set state='short' where id=?", (cid,))
             return False
         s.execute("update conversations set state='writing' where id=?", (cid,))
+        voices = None
+        if self.speakers.applies(rows):  # who said what, before the notes are written
+            self.speakers.label(cid, rows, now)
+            rows = self.transcript(cid)
+            voices = self.speakers.labels(cid) or None
         prev = next(iter(s.query(
             """select c.end_ts, n.title, n.summary from conversations c join conversation_notes n on n.id=c.notes_id
                where c.stream=? and c.end_ts < ? and c.end_ts >= ? order by c.end_ts desc limit 1""",
@@ -219,7 +234,7 @@ class Conversations:
         prompt = s.prompt("notes")
         model = settings.get(s, "notes_model")
         backend = self.backend_factory(FRAME + (prompt["body"] if prompt else DEFAULT_NOTES_PROMPT), model)
-        user = build_notes_input(c["stream"], rows[-1]["thread_name"], rows, dict(prev) if prev else None)
+        user = build_notes_input(c["stream"], rows[-1]["thread_name"], rows, dict(prev) if prev else None, voices)
         try:
             res = backend.classify(user)
             err, out = res.error, res.result
@@ -261,6 +276,7 @@ class Conversations:
         self.assign()
         self.close_quiet(now)
         self.write_next(now)
+        self.speakers.sweep(now, self.quiet_s())
 
     # --- reading ---------------------------------------------------------------------------
 
@@ -301,7 +317,10 @@ class Conversations:
             return None
         d = dict(c[0])
         d["label"] = self._label(c[0])
-        d["transcript"] = [{"id": r["id"], "ts": r["ts"], "speaker": r["speaker"], "text": r["text"],
+        voices = self.speakers.labels(cid)
+        d["speakers"] = sorted(voices.values(), key=lambda v: v["label"])
+        d["transcript"] = [{"id": r["id"], "ts": r["ts"], "text": r["text"], "cluster": r["speaker_cluster"],
+                            "speaker": voices[r["speaker_cluster"]]["label"] if r["speaker_cluster"] in voices else r["speaker"],
                             "to_agent": spoken_to(r).strip(" ()") or None} for r in self.transcript(cid)]
         d["versions"] = [self._notes(n) for n in self.store.query(
             "select * from conversation_notes where conversation_id=? order by id desc", (cid,))]

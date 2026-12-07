@@ -7,6 +7,7 @@ from autoagent.classifier import ClassifyResult
 from autoagent.conversations import Conversations, NotesResult
 from autoagent.models import Event
 from autoagent.server import create_app
+from autoagent.speakers import Speakers
 from autoagent.store import Store
 
 T0 = time.mktime((2026, 12, 3, 20, 0, 0, 0, 0, -1))
@@ -51,10 +52,14 @@ def talk(s, start, minutes, every=30, first=0, **kw):
     return start + (n - 1) * every
 
 
+def no_audio(start, end):
+    raise RuntimeError("no kept audio")
+
+
 def setup(tmp_path, **kw):
     s = Store(tmp_path / "a.db")
     w = Writer(**kw)
-    return s, Conversations(s, w.factory), w
+    return s, Conversations(s, w.factory, Speakers(s, no_audio, tmp_path / "audio")), w
 
 
 def states(s):

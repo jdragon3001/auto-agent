@@ -6,13 +6,15 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 APP="$HOME/Applications/AutoAgent.app"
 IDENTITY="${AA_SIGN_IDENTITY:-Apple Development}"   # a stable identity keeps macOS permissions across rebuilds
 
-(cd "$ROOT/mac-capture" && swift build -c release --product AutoAgentApp && swift build -c release --product aa-calls)
+(cd "$ROOT/mac-capture" && swift build -c release --product AutoAgentApp && swift build -c release --product aa-calls \
+  && swift build -c release --product aa-diarize)
 (cd "$ROOT/hub" && uv sync -q)
 
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$ROOT/mac-capture/.build/release/AutoAgentApp" "$APP/Contents/MacOS/AutoAgent"
 cp "$ROOT/mac-capture/.build/release/aa-calls" "$APP/Contents/MacOS/aa-calls"
+cp "$ROOT/mac-capture/.build/release/aa-diarize" "$APP/Contents/MacOS/aa-diarize"
 
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -33,6 +35,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 PLIST
 
 codesign --force --sign "$IDENTITY" "$APP/Contents/MacOS/aa-calls"
+codesign --force --sign "$IDENTITY" "$APP/Contents/MacOS/aa-diarize"
 codesign --force --sign "$IDENTITY" "$APP"
 
 # Where the app finds the hub, and a PATH that reaches the claude CLI (GUI apps get a bare PATH).
@@ -45,4 +48,6 @@ f = os.path.expanduser("~/.autoagent/app.json")
 json.dump({"repo": root, "path": path}, open(f, "w"), indent=2)
 os.chmod(f, 0o600)
 PY
+# Speaker models (~21 MB): downloaded once here; aa-diarize runs with the network disabled afterwards.
+"$APP/Contents/MacOS/aa-diarize" --prepare >/dev/null 2>&1 || echo "warning: speaker models not downloaded (aa-diarize --prepare)"
 echo "Built $APP"
