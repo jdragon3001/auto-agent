@@ -47,12 +47,24 @@
   .feed .row { display:grid; grid-template-columns:110px 120px 1fr; gap:10px; padding:6px 0; border-bottom:1px solid var(--line); }
   .muted { color:var(--muted); }
   #err { color:var(--bad); }
+  .conv { cursor:pointer; }
+  .conv:hover { border-color:var(--acc); }
+  .pill.noted { color:var(--ok); border-color:var(--ok); }
+  .pill.open, .pill.queued, .pill.writing { color:var(--mid); border-color:var(--mid); }
+  .pill.failed { color:var(--bad); border-color:var(--bad); }
+  .md h4 { margin:12px 0 4px; } .md ul { margin:4px 0; padding-left:20px; } .md p { margin:4px 0; }
+  .tline { display:grid; grid-template-columns:70px 1fr; gap:8px; padding:2px 0; }
+  .tline.agent { opacity:.55; }
+  textarea { width:100%; min-height:260px; background:var(--bg); color:var(--text); border:1px solid var(--line); border-radius:6px; padding:8px; font:13px/1.45 ui-monospace, Menlo, monospace; }
+  .row2 { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-top:8px; }
+  .row2 input, .row2 select { background:var(--card); color:var(--text); border:1px solid var(--line); border-radius:6px; padding:4px 8px; font:inherit; }
+  .back { cursor:pointer; color:var(--acc); }
 </style>
 </head>
 <body>
 <header>
   <h1>autoagent</h1>
-  <div class="tabs"><button data-tab="topics" class="on">Topics</button><button data-tab="log">Activity log</button><button data-tab="tasks">Actions</button><button data-tab="feed">Raw feed</button></div>
+  <div class="tabs"><button data-tab="convs" class="on">Conversations</button><button data-tab="topics">Topics</button><button data-tab="log">Activity log</button><button data-tab="tasks">Actions</button><button data-tab="feed">Raw feed</button></div>
   <div class="filters">
     <label class="muted">min confidence <select id="minconf"><option>0</option><option>0.3</option><option selected>0.5</option><option>0.7</option></select></label>
     <input id="q" placeholder="filter text…">
@@ -62,7 +74,9 @@
 <main>
   <section class="stats" id="stats"></section>
   <section id="log" hidden></section>
-  <section id="topics"></section>
+  <section id="convs"></section>
+  <section id="convsettings" hidden></section>
+  <section id="topics" hidden></section>
   <section id="tasks" hidden></section>
   <section id="feed" class="feed" hidden></section>
 </main>
@@ -233,18 +247,140 @@ async function loadFeed() {
     el("span", { class: "muted" }, `${r.source} · ${r.speaker}`), el("span", {}, (r.thread_name ? `[${r.thread_name}] ` : "") + r.text)));
 }
 
-let tab = "topics";
+// ---- Conversations: transcript + notes per conversation, graded, with an editable notes prompt ----
+let openConv = null;          // id of the conversation shown in full, or null for the list
+const STATE_TEXT = { open: "in progress", short: "too short for notes", queued: "notes queued", writing: "writing notes…",
+                     noted: "notes", failed: "notes failed" };
+const mins = (a, b) => Math.max(1, Math.round((b - a) / 60));
+const clock = ts => new Date(ts * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+
+// Minimal markdown → DOM (headings, bullets, **bold**), built with text nodes only: notes are model output.
+function md(text) {
+  const box = el("div", { class: "md" }); let ul = null;
+  const inline = t => { const p = el("span"); t.split("**").forEach((part, i) => p.append(i % 2 ? el("b", {}, part) : part)); return p; };
+  for (const raw of (text || "").split("\n")) {
+    const line = raw.trimEnd();
+    if (/^\s*[-*] /.test(line)) { if (!ul) box.append(ul = el("ul")); ul.append(el("li", {}, inline(line.replace(/^\s*[-*] /, "")))); continue; }
+    ul = null;
+    if (/^#+ /.test(line)) box.append(el("h4", {}, line.replace(/^#+ /, "")));
+    else if (line.trim()) box.append(el("p", {}, inline(line)));
+  }
+  return box;
+}
+
+function statusLine(c) {
+  if (c.state === "open") {
+    const left = Math.max(0, Math.round((c.closes_at - Date.now() / 1000) / 60));
+    return c.notes ? `talk picked back up · notes rewritten after ${left} quiet min if enough new was said`
+                   : `notes once it has been quiet for ${left} more min`;
+  }
+  if (c.state === "failed") return "notes failed: " + (c.error || "");
+  return STATE_TEXT[c.state] + (c.stale ? " · words arrived after these notes" : "");
+}
+
+async function loadConvs() {
+  const box = document.getElementById("convs");
+  if (openConv) return showConv(openConv);
+  const rows = await api("/api/conversations?limit=100");
+  const q = document.getElementById("q").value.toLowerCase();
+  box.replaceChildren(el("div", { class: "row2" }, el("span", { class: "back", onclick: () => toggleSettings() }, "⚙ notes prompt & settings")));
+  let day = "";
+  for (const c of rows.filter(c => !q || JSON.stringify(c).toLowerCase().includes(q))) {
+    const d = new Date(c.start_ts * 1000).toLocaleDateString([], { weekday: "long", month: "short", day: "numeric" });
+    if (d !== day) box.append(el("h3", {}, day = d));
+    const n = c.notes;
+    box.append(el("div", { class: "card conv" + (c.state === "short" || (n && ["media", "noise", "dictation"].includes(n.kind)) ? " low" : ""),
+                           onclick: () => { openConv = c.id; showConv(c.id); } },
+      el("div", { class: "meta" }, el("span", {}, `${clock(c.start_ts)} – ${clock(c.end_ts)} · ${mins(c.start_ts, c.end_ts)} min`),
+        el("span", {}, c.label), el("span", {}, `${c.words} words`), el("span", { class: "pill " + c.state }, statusLine(c)),
+        n && n.kind !== "conversation" ? el("span", { class: "pill" }, n.kind) : null,
+        c.n_actions ? el("span", {}, `${c.n_actions} action${c.n_actions > 1 ? "s" : ""}`) : null,
+        n && n.grade ? el("span", {}, n.grade.verdict === "good" ? "👍" : "👎") : null),
+      el("div", { class: "intent" }, n ? n.title : ""),
+      n ? el("div", {}, n.summary) : null));
+  }
+  if (!rows.length) box.append(el("p", { class: "muted" }, "No conversations yet. They appear as soon as anyone speaks."));
+}
+
+async function showConv(id) {
+  const c = await api(`/api/conversations/${id}`);
+  const box = document.getElementById("convs");
+  const post = async (path, body) => { await api(path, { method: "POST", body: JSON.stringify(body || {}) }); showConv(id); };
+  const [cur, ...older] = c.versions;
+  const grade = n => {
+    const why = el("input", { placeholder: "why? (what was good, missing or wrong — this is what tunes the prompt)", value: n.grade ? n.grade.note : "", style: "flex:1;min-width:260px" });
+    const btn = (v, label) => el("button", { class: n.grade && n.grade.verdict === v ? "on" : "",
+      onclick: () => post("/api/grades", { subject: "notes", subject_id: n.id, verdict: n.grade && n.grade.verdict === v && !why.value ? null : v, note: why.value }) }, label);
+    return el("div", { class: "actions row2" }, btn("good", "👍 good notes"), btn("bad", "👎 not right"), why);
+  };
+  const notesCard = n => el("div", { class: "card" },
+    el("div", { class: "meta" }, el("span", { class: "pill" }, n.kind), el("span", {}, "written " + fmt(n.created_at)),
+      el("span", {}, n.model + (n.prompt_id ? ` · prompt v${n.prompt_id}` : " · default prompt")), n.people.length ? el("span", {}, n.people.join(", ")) : null),
+    el("div", { class: "intent" }, n.title), el("div", {}, n.summary),
+    n.highlights.length ? el("div", {}, el("h4", {}, "You flagged"), ...n.highlights.map(h => el("div", { class: "quote" }, `“${h.quote}” — ${h.why}`))) : null,
+    md(n.notes), grade(n));
+  box.replaceChildren(
+    el("div", { class: "row2" }, el("span", { class: "back", onclick: () => { openConv = null; loadConvs(); } }, "← all conversations")),
+    el("h3", {}, `${c.label} · ${new Date(c.start_ts * 1000).toLocaleString([], { weekday: "short", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })} – ${clock(c.end_ts)} (${mins(c.start_ts, c.end_ts)} min)`),
+    el("div", { class: "meta" }, el("span", { class: "pill " + c.state }, statusLine({ ...c, notes: cur, closes_at: null })),
+      ["noted", "failed", "short"].includes(c.state) ? el("button", { onclick: () => post(`/api/conversations/${id}/rewrite`) }, cur ? "↻ rewrite notes with the current prompt" : "write notes anyway") : null),
+    cur ? notesCard(cur) : null,
+    c.actions.length ? el("div", { class: "card" }, el("h4", {}, "Actions the AI logged here"),
+      ...c.actions.map(a => el("div", {}, `${a.status === "open" ? "•" : "✓"} ${a.action_summary || a.title}`))) : null,
+    c.topics.length ? el("div", { class: "card" }, el("h4", {}, "Topics"), ...c.topics.map(t => el("div", {}, `${t.title}: ${t.status}`))) : null,
+    older.length ? el("details", {}, el("summary", {}, `Earlier versions of these notes (${older.length})`), ...older.map(notesCard)) : null,
+    el("details", { open: "" }, el("summary", {}, `Full transcript (${c.transcript.length} lines)`),
+      ...c.transcript.map(t => el("div", { class: "tline" + (t.to_agent ? " agent" : "") }, el("span", { class: "muted" }, clock(t.ts)),
+        el("span", {}, (t.speaker !== "mic" ? t.speaker + ": " : "") + (t.to_agent ? "(to AI) " : "") + t.text)))));
+}
+
+async function toggleSettings() {
+  const box = document.getElementById("convsettings");
+  if (!box.hidden) { box.hidden = true; return; }
+  const [p, st] = await Promise.all([api("/api/prompts/notes"), api("/api/settings")]);
+  const ta = el("textarea", {}); ta.value = p.body;
+  const note = el("input", { placeholder: "what you changed and why (optional)", style: "flex:1" });
+  const msg = el("span", { class: "muted" });
+  const num = (key, label) => { const i = el("input", { type: "number", value: st[key], style: "width:70px" });
+    i.addEventListener("change", async () => { await api("/api/settings", { method: "POST", body: JSON.stringify({ [key]: i.value }) }); msg.textContent = "saved"; });
+    return el("label", {}, label + " ", i); };
+  const sel = (key, label, opts) => { const s = el("select", {}, ...opts.map(([v, t]) => { const o = el("option", { value: v }, t); if (v === st[key]) o.selected = true; return o; }));
+    s.addEventListener("change", async () => { await api("/api/settings", { method: "POST", body: JSON.stringify({ [key]: s.value }) }); msg.textContent = "saved"; });
+    return el("label", {}, label + " ", s); };
+  box.replaceChildren(el("div", { class: "card" },
+    el("h4", {}, "Notes prompt"),
+    el("div", { class: "muted" }, "How notes should be written. Saving makes a new version; notes record which version wrote them, so grades show which prompt works. Existing notes change only when you press rewrite."),
+    ta, el("div", { class: "row2" }, note,
+      el("button", { onclick: async () => { await api("/api/prompts/notes", { method: "POST", body: JSON.stringify({ body: ta.value, note: note.value }) }); box.hidden = true; toggleSettings(); } }, "Save as new version"),
+      el("button", { onclick: () => { ta.value = p.default; } }, "Load the built-in default")),
+    p.versions.length ? el("details", {}, el("summary", {}, `Versions (${p.versions.length})`),
+      ...p.versions.map(v => el("div", { class: "row2" }, el("span", {}, `v${v.id} · ${fmt(v.created_at)}${v.note ? " · " + v.note : ""}`),
+        el("button", { onclick: () => { ta.value = v.body; } }, "load")))) : null,
+    el("h4", {}, "Settings"),
+    el("div", { class: "row2" }, num("notes_quiet_minutes", "a conversation is over after this many quiet minutes"),
+      num("notes_min_words", "no notes below this many words")),
+    el("div", { class: "row2" }, sel("notes_model", "notes written by", [["claude-sonnet-5-5", "Sonnet"], ["claude-haiku-5-5", "Haiku"], ["claude-opus-5-5", "Opus"]]),
+      sel("research_delivery", "finished research will go to (once actions are on)", [["dashboard_push", "dashboard + phone notification"], ["imessage_self", "iMessage to myself"]])),
+    msg));
+  box.hidden = false;
+}
+
+let tab = "convs";
 async function refresh() {
-  try { document.getElementById("err").textContent = ""; await loadStats(); tab === "log" ? await loadLog() : tab === "tasks" ? await loadTasks() : tab === "topics" ? await loadTopics() : await loadFeed(); }
+  try { document.getElementById("err").textContent = ""; await loadStats(); tab === "convs" ? await loadConvs() : tab === "log" ? await loadLog() : tab === "tasks" ? await loadTasks() : tab === "topics" ? await loadTopics() : await loadFeed(); }
   catch (e) { document.getElementById("err").textContent = TOKEN ? e.message : "Open the link printed by `autoagent serve` (it carries the token)."; }
 }
 document.querySelectorAll(".tabs button").forEach(b => b.addEventListener("click", () => {
   tab = b.dataset.tab; document.querySelectorAll(".tabs button").forEach(x => x.classList.toggle("on", x === b));
-  for (const id of ["topics", "log", "tasks", "feed"]) document.getElementById(id).hidden = tab !== id; refresh();
+  for (const id of ["convs", "topics", "log", "tasks", "feed"]) document.getElementById(id).hidden = tab !== id;
+  if (tab !== "convs") document.getElementById("convsettings").hidden = true;
+  refresh();
 }));
 document.getElementById("minconf").addEventListener("change", refresh);
-document.getElementById("q").addEventListener("input", () => tab === "tasks" ? loadTasks() : tab === "topics" ? loadTopics() : loadLog());
-refresh(); setInterval(() => { if (!document.hidden && !document.activeElement?.closest?.(".actions")) refresh(); }, 15000);
+document.getElementById("q").addEventListener("input", () => tab === "convs" ? loadConvs() : tab === "tasks" ? loadTasks() : tab === "topics" ? loadTopics() : loadLog());
+// Don't redraw under someone typing (a grade's "why", the prompt editor) or reading a transcript.
+refresh(); setInterval(() => { const a = document.activeElement;
+  if (!document.hidden && !a?.closest?.(".actions") && !["TEXTAREA", "INPUT", "SELECT"].includes(a?.tagName) && !(tab === "convs" && openConv)) refresh(); }, 15000);
 </script>
 </body>
 </html>

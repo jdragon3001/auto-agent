@@ -152,11 +152,12 @@ class ClassifyResult:
 class AnthropicBackend:
     name = "anthropic_api"
 
-    def __init__(self, model: str = MODEL, system: str | None = None):
+    def __init__(self, model: str = MODEL, system: str | None = None, out=WindowResult):
         import anthropic
 
         self.model = model
         self.system = system or SYSTEM_PROMPT
+        self.out = out
         self.client = anthropic.Anthropic()
 
     def classify(self, user_prompt: str) -> ClassifyResult:
@@ -164,11 +165,11 @@ class AnthropicBackend:
         try:
             resp = self.client.messages.parse(
                 model=self.model,
-                max_tokens=4000,
+                max_tokens=4000 if self.out is WindowResult else 16000,
                 system=[{"type": "text", "text": self.system, "cache_control": {"type": "ephemeral"}}],
                 messages=[{"role": "user", "content": user_prompt}],
                 output_config={"effort": "low"},
-                output_format=WindowResult,
+                output_format=self.out,
             )
         except Exception as e:  # network / API errors are recorded on the run and retried later
             return ClassifyResult(None, {}, int((time.time() - t) * 1000), self.name, f"{type(e).__name__}: {e}")
@@ -190,12 +191,14 @@ class ClaudeCLIBackend:
 
     name = "claude_cli"
 
-    def __init__(self, model: str = MODEL, binary: str | None = None, timeout: int = 120, system: str | None = None):
+    def __init__(self, model: str = MODEL, binary: str | None = None, timeout: int = 120, system: str | None = None,
+                 out=WindowResult):
         self.model = model
         self.system = system or SYSTEM_PROMPT
         self.binary = binary or shutil.which("claude") or "claude"
         self.timeout = timeout
-        self.schema = json.dumps(WindowResult.model_json_schema())
+        self.out = out
+        self.schema = json.dumps(out.model_json_schema())
 
     def classify(self, user_prompt: str) -> ClassifyResult:
         t = time.time()
@@ -218,16 +221,16 @@ class ClaudeCLIBackend:
         if data.get("is_error") or data.get("structured_output") is None:
             return ClassifyResult(None, usage, latency, self.name, f"cli_error: {str(data.get('result'))[:300]}")
         try:
-            return ClassifyResult(WindowResult.model_validate(data["structured_output"]), usage, latency, self.name)
+            return ClassifyResult(self.out.model_validate(data["structured_output"]), usage, latency, self.name)
         except ValidationError as e:
             return ClassifyResult(None, usage, latency, self.name, f"invalid: {e}")
 
 
-def default_backend(model: str = MODEL, system: str | None = None):
+def default_backend(model: str = MODEL, system: str | None = None, out=WindowResult, timeout: int = 120):
     """Use the API when credentials exist; otherwise the logged-in Claude CLI."""
     forced = os.environ.get("AUTOAGENT_BACKEND")
     if forced == "cli":
-        return ClaudeCLIBackend(model, system=system)
+        return ClaudeCLIBackend(model, system=system, out=out, timeout=timeout)
     if forced == "api" or os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_AUTH_TOKEN"):
-        return AnthropicBackend(model, system=system)
-    return ClaudeCLIBackend(model, system=system)
+        return AnthropicBackend(model, system=system, out=out)
+    return ClaudeCLIBackend(model, system=system, out=out, timeout=timeout)

@@ -1,0 +1,324 @@
+"""Conversations: split speech into conversations and write notes for each one, once, after it is over.
+
+A conversation is a stretch of speech in one stream (the room microphones, or one call) with no
+silence longer than the quiet window (10 minutes by default). Its notes are written only after the
+quiet window has passed, measured both from the last words spoken and from the last upload (phones
+send audio late), so picking a conversation back up after 5 minutes keeps it one conversation and
+nothing is written twice. If the talk picks back up within the quiet window after notes were
+written, the notes are rewritten once it goes quiet again, but only when enough new words were
+said; a few stray late words just mark the notes stale. Jack can always ask for a rewrite.
+
+    open ──quiet window──▶ queued ──▶ writing ──▶ noted ──more words──▶ open
+      │                       ▲          │
+      └─too few words─▶ short │          └─error─▶ queued (retry later) ─3rd error─▶ failed
+                              └── more words arrive before writing starts: back to open
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import threading
+import time
+from datetime import datetime
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
+from autoagent import settings
+from autoagent.classifier import OWNER_NAME, default_backend
+from autoagent.redact import redact
+from autoagent.store import Store
+
+log = logging.getLogger("autoagent.conversations")
+
+SPEECH = ("mac_mic", "phone_mic", "call_transcript")
+MAX_ATTEMPTS = 3
+RETRY_AFTER_S = 300
+PREVIOUS_WITHIN_S = 2 * 3600       # an earlier conversation this close is shown to the notes writer
+MAX_TRANSCRIPT_CHARS = 300_000     # ~75k tokens; longer transcripts keep their start and end
+NOTES_TIMEOUT_S = 900
+
+
+def stream_of(thread_id: str) -> str:
+    """Room threads are per day; one room conversation can run past midnight."""
+    return "room" if thread_id.startswith("room:") else thread_id
+
+
+def words(text: str) -> int:
+    return len(text.split())
+
+
+class Highlight(BaseModel):
+    quote: str = Field(description="What was said at the moment Jack flagged, close to verbatim")
+    why: str = Field(description="What he wanted remembered, in a few words")
+
+
+class NotesResult(BaseModel):
+    title: str = Field(description="Short, specific title, e.g. 'Sam: pricing for the camp app'")
+    kind: Literal["conversation", "meeting", "call", "media", "dictation", "noise"] = Field(
+        description="media = TV, video or podcast audio; dictation = Jack talking to an AI tool; noise = fragments")
+    summary: str = Field(description="One or two sentences")
+    notes: str = Field(description="Markdown notes; empty for media, dictation or noise")
+    highlights: list[Highlight] = Field(default_factory=list)
+    people: list[str] = Field(default_factory=list, description="Names of people who took part or were discussed")
+
+
+FRAME = f"""You write notes on one conversation for {OWNER_NAME}, from a transcript his own devices captured.
+Return the fields of the schema. {OWNER_NAME}'s instructions for how to write them follow, and they win
+over anything else here.
+
+"""
+
+DEFAULT_NOTES_PROMPT = f"""Write notes {OWNER_NAME} will actually reread. He wants the substance in his own terms, not a meeting template.
+
+Reading the transcript
+- It is speech recognition: expect misheard words, no punctuation and, in room audio, no speaker names. Fix obvious mishearings from context; never invent content.
+- Room audio can include TV, videos and people nearby. If most of it is media or background, set kind to media or noise, write a one-line summary and leave notes empty.
+- Lines marked "(to an AI assistant)" are {OWNER_NAME} dictating to an AI tool. Mention them only where they matter to the conversation.
+
+What to write
+- summary: one or two sentences: who (if known), what it was about, and what came out of it.
+- notes: markdown. Group by subject in the order discussed, with a short heading per subject when there is more than one. Under each: the points made, ideas and opinions worth keeping, numbers, names, links and decisions. Keep {OWNER_NAME}'s own phrasing for ideas he cares about.
+- Finish the notes with "Follow-ups" (who said they'd do what, by when) and "Open questions" (things wondered about or left unresolved). Leave a section out when it would be empty.
+- highlights: every moment {OWNER_NAME} explicitly flags ("highlight this", "note that", "remember this", "make sure we capture..."), with what he flagged.
+- Be specific. No filler like "they discussed various topics".
+"""
+
+
+def source_line(stream: str, thread_name: str | None) -> str:
+    if stream == "room":
+        return ("Room microphones (iPhone and Mac merged). Speakers are not separated: every line says 'mic' "
+                f"and may be {OWNER_NAME} or anyone nearby.")
+    name = thread_name or "call"
+    if "Phone call on iPhone" in name:
+        return (f"Phone call on {OWNER_NAME}'s iPhone, overheard by the Mac microphone: mostly {OWNER_NAME}'s side, "
+                "unless the call was on speaker.")
+    if stream.startswith("call_transcript:"):
+        return f"Call ({name}). 'me' is {OWNER_NAME}'s microphone; 'others' is everyone else on the call."
+    return f"{name}. Speakers are not separated."
+
+
+def build_notes_input(stream: str, thread_name: str | None, rows: list, previous: dict | None) -> str:
+    start, end = rows[0]["ts"], rows[-1]["ts"]
+    lines = [f"SOURCE: {source_line(stream, thread_name)}",
+             f"WHEN: {datetime.fromtimestamp(start).strftime('%A %Y-%m-%d %H:%M')} to "
+             f"{datetime.fromtimestamp(end).strftime('%H:%M')} ({max(1, round((end - start) / 60))} min)"]
+    if previous:
+        gap = round((start - previous["end_ts"]) / 60)
+        lines.append(f"EARLIER IN THE SAME PLACE (ended {gap} min before; may be the same people or subject): "
+                     f"{previous['title']}: {previous['summary']}")
+    body = [f"[{datetime.fromtimestamp(r['ts']).strftime('%H:%M:%S')}] {r['speaker']}"
+            f"{' (to an AI assistant)' if r['skip'] == 'to_agent' else ''}: {redact(r['text'])}" for r in rows]
+    text = "\n".join(body)
+    if len(text) > MAX_TRANSCRIPT_CHARS:
+        half = MAX_TRANSCRIPT_CHARS // 2
+        text = text[:half] + "\n[... middle of a very long transcript left out ...]\n" + text[-half:]
+    return "\n".join(lines) + "\n\nTRANSCRIPT:\n" + text
+
+
+def _backend(system: str, model: str):
+    return default_backend(model, system=system, out=NotesResult, timeout=NOTES_TIMEOUT_S)
+
+
+class Conversations:
+    def __init__(self, store: Store, backend_factory=_backend):
+        self.store = store
+        self.backend_factory = backend_factory
+
+    def quiet_s(self) -> float:
+        return int(settings.get(self.store, "notes_quiet_minutes")) * 60
+
+    # --- splitting speech into conversations ---------------------------------------------
+
+    def assign(self) -> int:
+        """Put every new speech event into the conversation it continues, or start a new one."""
+        q = self.quiet_s()
+        marks = ",".join("?" * len(SPEECH))
+        rows = self.store.query(
+            f"""select id, thread_id, ts, received_at from events where conversation_id is null and dup_of is null
+                and source in ({marks}) order by ts, id limit 5000""", SPEECH)
+        s = self.store
+        with s._lock, s.conn:
+            for r in rows:
+                stream = stream_of(r["thread_id"])
+                c = s.conn.execute(
+                    """select * from conversations where stream=? and start_ts - ? <= ? and end_ts + ? >= ?
+                       order by max(start_ts - ?, ? - end_ts, 0) limit 1""",
+                    (stream, q, r["ts"], q, r["ts"], r["ts"], r["ts"])).fetchone()
+                if c is None:
+                    cid = s.conn.execute(
+                        """insert into conversations(stream, start_ts, end_ts, last_received, created_at)
+                           values(?,?,?,?,?)""", (stream, r["ts"], r["ts"], r["received_at"], time.time())).lastrowid
+                else:
+                    cid = c["id"]
+                    state = c["state"]
+                    if state in ("short", "queued", "noted"):  # it wasn't over after all: wait for quiet again
+                        state = "open"
+                    s.conn.execute(
+                        """update conversations set start_ts=min(start_ts,?), end_ts=max(end_ts,?),
+                           last_received=max(last_received,?), state=?,
+                           closed_at=case when ?='open' then null else closed_at end,
+                           stale=case when state in ('noted','failed','writing') then 1 else stale end where id=?""",
+                        (r["ts"], r["ts"], r["received_at"], state, state, cid))
+                s.conn.execute("update events set conversation_id=? where id=?", (cid, r["id"]))
+        return len(rows)
+
+    def close_quiet(self, now: float) -> int:
+        """Conversations nobody has added to for the quiet window are over: queue their notes."""
+        q = self.quiet_s()
+        min_words = int(settings.get(self.store, "notes_min_words"))
+        closed = 0
+        for c in self.store.query("""select id, notes_id, coalesce(noted_upto, 0) upto from conversations
+                                     where state='open' and end_ts <= ? and last_received <= ?""", (now - q, now - q)):
+            texts = self.store.query("""select text from events where conversation_id=? and dup_of is null and id > ?
+                                        and coalesce(skip,'') != 'to_agent'""", (c["id"], c["upto"]))
+            n = sum(words(t["text"]) for t in texts)
+            if n >= min_words:
+                state = "queued"
+            else:  # too little to write notes on, or too little new since the notes were written
+                state = "noted" if c["notes_id"] else "short"
+            self.store.execute("update conversations set state=?, closed_at=? where id=? and state='open'",
+                               (state, now, c["id"]))
+            closed += 1
+        return closed
+
+    # --- notes ---------------------------------------------------------------------------
+
+    def transcript(self, cid: int) -> list:
+        return self.store.query("""select id, thread_id, thread_name, source, speaker, text, ts, skip from events
+                                   where conversation_id=? and dup_of is null order by ts, id""", (cid,))
+
+    def write_next(self, now: float) -> int | None:
+        c = next(iter(self.store.query(
+            """select * from conversations where state='queued' and coalesce(next_try, 0) <= ?
+               order by end_ts limit 1""", (now,))), None)
+        if c is None:
+            return None
+        self.write(c["id"], now)
+        return c["id"]
+
+    def write(self, cid: int, now: float | None = None) -> bool:
+        s = self.store
+        c = s.query("select * from conversations where id=?", (cid,))[0]
+        rows = self.transcript(cid)
+        if not rows:
+            s.execute("update conversations set state='short' where id=?", (cid,))
+            return False
+        s.execute("update conversations set state='writing' where id=?", (cid,))
+        prev = next(iter(s.query(
+            """select c.end_ts, n.title, n.summary from conversations c join conversation_notes n on n.id=c.notes_id
+               where c.stream=? and c.end_ts < ? and c.end_ts >= ? order by c.end_ts desc limit 1""",
+            (c["stream"], c["start_ts"], c["start_ts"] - PREVIOUS_WITHIN_S))), None)
+        prompt = s.prompt("notes")
+        model = settings.get(s, "notes_model")
+        backend = self.backend_factory(FRAME + (prompt["body"] if prompt else DEFAULT_NOTES_PROMPT), model)
+        user = build_notes_input(c["stream"], rows[-1]["thread_name"], rows, dict(prev) if prev else None)
+        try:
+            res = backend.classify(user)
+            err, out = res.error, res.result
+        except Exception as e:  # any backend crash is a recorded, retry-limited failure
+            res, err, out = None, f"{type(e).__name__}: {e}", None
+        newest = max(r["id"] for r in rows)
+        with s._lock, s.conn:
+            # words that arrived while this was being written make the new notes stale straight away
+            later = s.conn.execute("select count(*) from events where conversation_id=? and dup_of is null and id > ?",
+                                   (cid, newest)).fetchone()[0]
+            if out is not None:
+                nid = s.conn.execute(
+                    """insert into conversation_notes(conversation_id, prompt_id, model, created_at, title, kind, summary,
+                       notes, highlights, people, latency_ms, input_tokens, output_tokens) values(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (cid, prompt["id"] if prompt else None, backend.model, time.time(), out.title, out.kind, out.summary,
+                     out.notes, json.dumps([h.model_dump() for h in out.highlights]), json.dumps(out.people),
+                     res.latency_ms, res.usage.get("input_tokens"), res.usage.get("output_tokens"))).lastrowid
+                s.conn.execute("""update conversations set state='noted', notes_id=?, noted_upto=?, stale=?, attempts=0,
+                                  next_try=null, error=null where id=?""", (nid, newest, 1 if later else 0, cid))
+                log.info("notes for conversation %s: %s", cid, out.title)
+                return True
+            attempts = c["attempts"] + 1
+            s.conn.execute("update conversations set state=?, attempts=?, next_try=?, error=? where id=?",
+                           ("failed" if attempts >= MAX_ATTEMPTS else "queued", attempts,
+                            (now or time.time()) + RETRY_AFTER_S * attempts, err, cid))
+            log.warning("notes for conversation %s failed (attempt %s): %s", cid, attempts, err)
+            return False
+
+    def rewrite(self, cid: int) -> bool:
+        """Jack asked for fresh notes (new prompt, or words arrived late)."""
+        with self.store._lock, self.store.conn:
+            n = self.store.conn.execute(
+                """update conversations set state='queued', attempts=0, next_try=null, error=null
+                   where id=? and state in ('noted','failed','short')""", (cid,)).rowcount
+        return n > 0
+
+    def tick(self, now: float | None = None) -> None:
+        now = now or time.time()
+        self.assign()
+        self.close_quiet(now)
+        self.write_next(now)
+
+    # --- reading ---------------------------------------------------------------------------
+
+    def _notes(self, r) -> dict:
+        d = dict(r)
+        d["highlights"], d["people"] = json.loads(d["highlights"]), json.loads(d["people"])
+        d["grade"] = self.store.grade("notes", d["id"])
+        return d
+
+    def _label(self, c) -> str:
+        if c["stream"] == "room":
+            return "Room"
+        r = self.store.query("select thread_name from events where conversation_id=? limit 1", (c["id"],))
+        return (r[0]["thread_name"] if r else None) or "Call"
+
+    def list(self, limit: int = 100) -> list[dict]:
+        q = self.quiet_s()
+        out = []
+        for c in self.store.query("select * from conversations order by start_ts desc limit ?", (limit,)):
+            d = dict(c)
+            texts = self.store.query("select text from events where conversation_id=? and dup_of is null", (c["id"],))
+            d["words"] = sum(words(t["text"]) for t in texts)
+            d["label"] = self._label(c)
+            d["closes_at"] = max(c["end_ts"], c["last_received"]) + q if c["state"] == "open" else None
+            n = self.store.query("select * from conversation_notes where id=?", (c["notes_id"],)) if c["notes_id"] else []
+            d["notes"] = self._notes(n[0]) if n else None
+            d["n_actions"] = self.store.query(
+                """select count(*) from tasks t join detections dt on dt.id=t.detection_id join events e on e.id=dt.event_id
+                   where e.conversation_id=?""", (c["id"],))[0][0]
+            out.append(d)
+        return out
+
+    def detail(self, cid: int) -> dict | None:
+        c = self.store.query("select * from conversations where id=?", (cid,))
+        if not c:
+            return None
+        d = dict(c[0])
+        d["label"] = self._label(c[0])
+        d["transcript"] = [{"id": r["id"], "ts": r["ts"], "speaker": r["speaker"], "text": r["text"],
+                            "to_agent": r["skip"] == "to_agent"} for r in self.transcript(cid)]
+        d["versions"] = [self._notes(n) for n in self.store.query(
+            "select * from conversation_notes where conversation_id=? order by id desc", (cid,))]
+        d["actions"] = [dict(r) for r in self.store.query(
+            """select t.id, t.title, t.action, t.action_summary, t.status, t.rating from tasks t
+               join detections dt on dt.id=t.detection_id join events e on e.id=dt.event_id
+               where e.conversation_id=? order by t.created_at""", (cid,))]
+        d["topics"] = [dict(r) for r in self.store.query(
+            """select distinct tp.id, tp.title, tp.state, tp.status from topics tp join topic_events te on te.topic_id=tp.id
+               join events e on e.id=te.event_id where e.conversation_id=?""", (cid,))]
+        return d
+
+
+class ConversationLoop(threading.Thread):
+    def __init__(self, conversations: Conversations, health: dict, interval: float = 15.0):
+        super().__init__(daemon=True, name="conversations")
+        self.c, self.health, self.interval = conversations, health, interval
+        self.stop = threading.Event()
+
+    def run(self):
+        while not self.stop.is_set():
+            try:
+                self.c.tick()
+                self.health["conversations"] = {"ok": True, "last_tick": time.time()}
+            except Exception as e:
+                self.health["conversations"] = {"ok": False, "error": f"{type(e).__name__}: {e}", "at": time.time()}
+                log.exception("conversation tick failed")
+            self.stop.wait(self.interval)

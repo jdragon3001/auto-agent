@@ -122,6 +122,66 @@ create table if not exists topic_events (
     primary key (topic_id, event_id)
 );
 
+-- A stretch of speech in one stream (the room, or one call) with no silence longer than the quiet window.
+create table if not exists conversations (
+    id integer primary key,
+    stream text not null,                  -- 'room' or a call thread id
+    start_ts real not null,
+    end_ts real not null,                  -- when the last words were spoken
+    last_received real not null,           -- when the last words reached the hub (phones upload late)
+    state text not null default 'open',    -- open | short | queued | writing | noted | failed
+    notes_id integer,                      -- the notes currently shown
+    noted_upto integer,                    -- newest event those notes were written from
+    stale integer not null default 0,      -- words arrived after the notes were written
+    attempts integer not null default 0,
+    next_try real,
+    error text,
+    created_at real not null,
+    closed_at real
+);
+create index if not exists conversations_stream on conversations(stream, end_ts);
+create table if not exists conversation_notes (
+    id integer primary key,
+    conversation_id integer not null references conversations(id),
+    prompt_id integer,                     -- the notes prompt version that wrote these (null = built-in default)
+    model text,
+    created_at real not null,
+    title text not null,
+    kind text not null,
+    summary text not null,
+    notes text not null,
+    highlights text not null default '[]',
+    people text not null default '[]',
+    latency_ms integer,
+    input_tokens integer,
+    output_tokens integer
+);
+
+-- Every editable prompt, one row per saved version; the newest row of a name is the one in use.
+create table if not exists prompts (
+    id integer primary key,
+    name text not null,
+    body text not null,
+    note text not null default '',
+    created_at real not null
+);
+
+-- Jack's verdict on anything the AI produced, the raw material for tuning it.
+create table if not exists grades (
+    id integer primary key,
+    subject text not null,                 -- notes | ...
+    subject_id integer not null,
+    verdict text not null,                 -- good | bad
+    note text not null default '',         -- why, in his words
+    created_at real not null,
+    unique (subject, subject_id)
+);
+
+create table if not exists settings (
+    key text primary key,
+    value text not null
+);
+
 create table if not exists cursors (
     source text primary key,
     value text not null,
@@ -157,6 +217,11 @@ class Store:
         if tcols and "action" not in tcols:
             self.conn.execute("""update tasks set action=(select d.action from detections d where d.id=tasks.detection_id),
                                  agent_prompt=(select json_extract(d.data,'$.agent_prompt') from detections d where d.id=tasks.detection_id)""")
+        if "conversation_id" not in cols:
+            self.conn.execute("alter table events add column conversation_id integer")
+            self.conn.execute("create index if not exists events_conversation on events(conversation_id)")
+        # notes interrupted by a restart are written again
+        self.conn.execute("update conversations set state='queued' where state='writing'")
         if "skip" not in cols:  # kept for context and search, never classified (e.g. 'to_agent': dictated to an AI)
             self.conn.execute("alter table events add column skip text")
         try:
@@ -512,6 +577,40 @@ class Store:
                               "seconds_ago": round(time.time() - r["updated_at"])} for r in rows}
 
     # ---- cursors -------------------------------------------------------
+    # settings, prompts, grades: the knobs Jack tunes and the verdicts he gives
+
+    def setting(self, key: str, default: str) -> str:
+        r = self.query("select value from settings where key=?", (key,))
+        return r[0]["value"] if r else default
+
+    def set_setting(self, key: str, value: str) -> None:
+        self.execute("insert into settings(key, value) values(?,?) on conflict(key) do update set value=excluded.value",
+                     (key, value))
+
+    def prompt(self, name: str) -> sqlite3.Row | None:
+        r = self.query("select * from prompts where name=? order by id desc limit 1", (name,))
+        return r[0] if r else None
+
+    def save_prompt(self, name: str, body: str, note: str = "") -> int:
+        with self._lock, self.conn:
+            return self.conn.execute("insert into prompts(name, body, note, created_at) values(?,?,?,?)",
+                                     (name, body, note, time.time())).lastrowid
+
+    def prompt_versions(self, name: str) -> list[dict]:
+        return [dict(r) for r in self.query("select * from prompts where name=? order by id desc", (name,))]
+
+    def set_grade(self, subject: str, subject_id: int, verdict: str | None, note: str = "") -> None:
+        if verdict is None:
+            self.execute("delete from grades where subject=? and subject_id=?", (subject, subject_id))
+        else:
+            self.execute("""insert into grades(subject, subject_id, verdict, note, created_at) values(?,?,?,?,?)
+                            on conflict(subject, subject_id) do update set verdict=excluded.verdict, note=excluded.note,
+                            created_at=excluded.created_at""", (subject, subject_id, verdict, note, time.time()))
+
+    def grade(self, subject: str, subject_id: int) -> dict | None:
+        r = self.query("select verdict, note from grades where subject=? and subject_id=?", (subject, subject_id))
+        return dict(r[0]) if r else None
+
     def get_cursor(self, source: str) -> str | None:
         with self._lock:
             row = self.conn.execute("select value from cursors where source=?", (source,)).fetchone()

@@ -18,7 +18,8 @@ from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 from autoagent.models import Event
-from autoagent import room
+from autoagent import room, settings
+from autoagent.conversations import DEFAULT_NOTES_PROMPT, ConversationLoop, Conversations
 from autoagent.sources.imessage import IMessageSource
 from autoagent.store import Store
 from autoagent.worker import Classifier, LiveWorker
@@ -92,6 +93,18 @@ class RatingIn(BaseModel):
 
 class TopicStateIn(BaseModel):
     state: Literal["closed", "active"]
+
+
+class GradeIn(BaseModel):
+    subject: Literal["notes"]
+    subject_id: int
+    verdict: Literal["good", "bad"] | None
+    note: str = Field(default="", max_length=4000)
+
+
+class PromptIn(BaseModel):
+    body: str = Field(min_length=20, max_length=50_000)
+    note: str = Field(default="", max_length=500)
 
 
 class LabelIn(BaseModel):
@@ -201,6 +214,57 @@ def create_app(store: Store, token: str) -> FastAPI:
             raise HTTPException(404)
         store.execute("update topics set nudge_rating=? where id=?", (body.rating, topic_id))
         return {"ok": True}
+
+    conv = Conversations(store)
+
+    @app.get("/api/conversations", dependencies=[Depends(auth)])
+    def conversations(limit: int = Query(60, le=500)):
+        return conv.list(limit)
+
+    @app.get("/api/conversations/{cid}", dependencies=[Depends(auth)])
+    def conversation(cid: int):
+        d = conv.detail(cid)
+        if d is None:
+            raise HTTPException(404)
+        return d
+
+    @app.post("/api/conversations/{cid}/rewrite", dependencies=[Depends(auth)])
+    def rewrite(cid: int):
+        if not conv.rewrite(cid):
+            raise HTTPException(409, "notes are being written or the conversation isn't over yet")
+        return {"ok": True}
+
+    @app.post("/api/grades", dependencies=[Depends(auth)])
+    def grade(body: GradeIn):
+        if not store.query("select 1 from conversation_notes where id=?", (body.subject_id,)):
+            raise HTTPException(404)
+        store.set_grade(body.subject, body.subject_id, body.verdict, body.note)
+        return {"ok": True}
+
+    @app.get("/api/prompts/notes", dependencies=[Depends(auth)])
+    def notes_prompt():
+        cur = store.prompt("notes")
+        return {"body": cur["body"] if cur else DEFAULT_NOTES_PROMPT, "id": cur["id"] if cur else None,
+                "default": DEFAULT_NOTES_PROMPT, "versions": store.prompt_versions("notes")}
+
+    @app.post("/api/prompts/notes", dependencies=[Depends(auth)])
+    def save_notes_prompt(body: PromptIn):
+        return {"id": store.save_prompt("notes", body.body, body.note)}
+
+    @app.get("/api/settings", dependencies=[Depends(auth)])
+    def get_settings():
+        return settings.all_settings(store)
+
+    @app.post("/api/settings", dependencies=[Depends(auth)])
+    def set_settings(body: dict[str, str | int]):
+        try:
+            for k, v in body.items():
+                settings.update(store, k, str(v))
+        except KeyError as e:
+            raise HTTPException(400, f"unknown setting {e}")
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        return settings.all_settings(store)
 
     @app.get("/api/actions/summary", dependencies=[Depends(auth)])
     def actions_summary():
@@ -371,6 +435,7 @@ def serve(store: Store, host: str, port: int, imessage: bool = True, backfill_mi
     if imessage:
         threads.append(IMessageWatcher(store, backfill_minutes=backfill_minutes))
     threads.append(WorkerLoop(LiveWorker(store, Classifier(store))))
+    threads.append(ConversationLoop(Conversations(store), HEALTH))
     if context:
         from autoagent.context import FALLBACK_MODEL, ContextRunner, ContextWorker
         from autoagent.index import Index
