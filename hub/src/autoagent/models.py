@@ -37,18 +37,19 @@ IntentType = Literal[
 
 
 
-class Detection(BaseModel):
-    """One actionable intent the classifier found in a window of events."""
+class ActionFields(BaseModel):
+    """What the AI would do about one moment, and why: shared by live detections and the actions
+    pulled from a whole conversation once it is over."""
 
-    event_ref: int = Field(description="The [n] number of the message/segment the intent is in")
     intent_type: IntentType
     owner: str = Field(description="'me', the other person's name, or 'group'")
     quote: str = Field(description="The exact words that carry the intent, copied from the input")
     interpreted_intent: str = Field(description="One sentence: what the person actually wants or committed to, with the context filled in")
     ai_can_help: Literal["fully", "partially", "no"]
-    action: str = Field(description="Short snake_case name for the action an AI agent would take, any action you can "
-                                    "imagine an agent doing (e.g. research, add_todo, draft_email, order_on_amazon, "
-                                    "book_table, compare_prices, build_lead_list); 'none' only if nothing should happen")
+    action: str = Field(description="The kind of action, in snake_case: one from ACTION KINDS when it fits, otherwise "
+                                    "a new general kind (it is proposed to Jack); 'none' only if nothing should happen")
+    area: str = Field(default="", description="Which of AREAS this belongs to (Personal or a project), by its exact name; "
+                                              "a new name only for a clearly new project")
     action_summary: str = Field(description="One line, starting with a verb: exactly what the AI would do, "
                                 "e.g. 'Research Stripe's international card fees and send Jack a 3-line summary'")
     tools_needed: list[str] = Field(description="Tools an agent would need, e.g. web_search, gmail, calendar, imessage_send, notion, github, browser")
@@ -58,6 +59,12 @@ class Detection(BaseModel):
     watch_keywords: list[str] = Field(
         default_factory=list,
         description="2-5 distinctive words or names likely to appear when this gets done or comes up again (e.g. ['PS5', 'Xbox'])")
+
+
+class Detection(ActionFields):
+    """One actionable intent the classifier found in a window of events."""
+
+    event_ref: int = Field(description="The [n] number of the message/segment the intent is in")
 
 
 class Resolution(BaseModel):

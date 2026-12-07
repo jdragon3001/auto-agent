@@ -25,8 +25,9 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
-from autoagent import settings
+from autoagent import catalog, settings
 from autoagent.classifier import OWNER_NAME, default_backend, spoken_to
+from autoagent.models import ActionFields
 from autoagent.redact import redact
 from autoagent.segmenting import Segmenter
 from autoagent.speakers import Speakers
@@ -59,6 +60,10 @@ class Highlight(BaseModel):
     why: str = Field(description="What he wanted remembered, in a few words")
 
 
+class ConversationAction(ActionFields):
+    at: str = Field(description="HH:MM:SS of the transcript line where it was said")
+
+
 class NotesResult(BaseModel):
     title: str = Field(description="Short, specific title, e.g. 'Sam: pricing for the camp app'")
     kind: Literal["conversation", "meeting", "call", "media", "dictation", "noise"] = Field(
@@ -67,11 +72,22 @@ class NotesResult(BaseModel):
     notes: str = Field(description="Markdown notes; empty for media, dictation or noise")
     highlights: list[Highlight] = Field(default_factory=list)
     people: list[str] = Field(default_factory=list, description="Names of people who took part or were discussed")
+    actions: list[ConversationAction] = Field(default_factory=list, description="See ACTIONS in the instructions")
 
 
 FRAME = f"""You write notes on one conversation for {OWNER_NAME}, from a transcript his own devices captured.
-Return the fields of the schema. {OWNER_NAME}'s instructions for how to write them follow, and they win
-over anything else here.
+Return the fields of the schema. {OWNER_NAME}'s instructions for how to write the notes follow these, and
+they win over anything else here about the notes.
+
+ACTIONS: the conversation is over, so you can see where each thread of it ended up. List in `actions`
+what an AI assistant should do for {OWNER_NAME} because of it: things he committed to or was asked to
+do, reminders, dates to hold, things to buy, gift ideas for someone, things someone else promised him
+(owner = that person; kind waiting_on), research he or others wanted, drafts worth writing. Take the
+final word: when something was walked back, changed or settled later in the conversation, log where
+it ended up, or nothing. Skip what was done on the spot, small talk, ideas nobody wants pursued, plans
+other people own with nothing for {OWNER_NAME}, TV or video audio, and anything in ALREADY LOGGED.
+Use ACTION KINDS and AREAS from the input. `at` is the time of the line it was said on. No actions for
+media, dictation or noise. Most conversations have none or a few; a dozen good ones beat a hundred.
 
 """
 
@@ -113,10 +129,12 @@ VOICES_NOTE = (f"Speakers were told apart by voice on this Mac: names are recogn
 
 
 def build_notes_input(stream: str, thread_name: str | None, rows: list, previous: dict | None,
-                      voices: dict[str, dict] | None = None, continues: dict | None = None) -> str:
+                      voices: dict[str, dict] | None = None, continues: dict | None = None,
+                      catalog_block: str = "", logged: list[str] = ()) -> str:
     voices = voices or {}
     start, end = rows[0]["ts"], rows[-1]["ts"]
-    lines = [f"SOURCE: {source_line(stream, thread_name)}" + (f" {VOICES_NOTE}" if voices else ""),
+    lines = ([catalog_block, ""] if catalog_block else []) + [
+             f"SOURCE: {source_line(stream, thread_name)}" + (f" {VOICES_NOTE}" if voices else ""),
              f"WHEN: {datetime.fromtimestamp(start).strftime('%A %Y-%m-%d %H:%M')} to "
              f"{datetime.fromtimestamp(end).strftime('%H:%M')} ({max(1, round((end - start) / 60))} min)"]
     if previous:
@@ -127,6 +145,8 @@ def build_notes_input(stream: str, thread_name: str | None, rows: list, previous
         lines.append(f"PICKS UP AN EARLIER CONVERSATION from {datetime.fromtimestamp(continues['start_ts']).strftime('%H:%M')} "
                      f"(write these notes on what is new here, and say it continues that one): "
                      f"{continues['title']}: {continues['summary']}")
+    if logged:
+        lines.append("ALREADY LOGGED from this conversation (don't log again):\n" + "\n".join(f"- {a}" for a in logged))
     body = [f"[{datetime.fromtimestamp(r['ts']).strftime('%H:%M:%S')}] "
             f"{voices[r['speaker_cluster']]['label'] if r['speaker_cluster'] in voices else r['speaker']}"
             f"{spoken_to(r)}: {redact(r['text'])}" for r in rows]
@@ -135,6 +155,19 @@ def build_notes_input(stream: str, thread_name: str | None, rows: list, previous
         half = MAX_TRANSCRIPT_CHARS // 2
         text = text[:half] + "\n[... middle of a very long transcript left out ...]\n" + text[-half:]
     return "\n".join(lines) + "\n\nTRANSCRIPT:\n" + text
+
+
+def line_at(rows: list, at: str) -> int:
+    """The event an action was said in, from the HH:MM:SS the notes writer gave (nearest line)."""
+    try:
+        h, m, sec = (int(x) for x in at.split(":"))
+    except ValueError:
+        return rows[-1]["id"]
+    day = datetime.fromtimestamp(rows[0]["ts"])
+    want = day.replace(hour=h, minute=m, second=sec).timestamp()
+    if want < rows[0]["ts"] - 43200:     # the conversation ran past midnight
+        want += 86400
+    return min(rows, key=lambda r: abs(r["ts"] - want))["id"]
 
 
 def _backend(system: str, model: str):
@@ -258,8 +291,11 @@ class Conversations:
         prompt = s.prompt("notes")
         model = settings.get(s, "notes_model")
         backend = self.backend_factory(FRAME + (prompt["body"] if prompt else DEFAULT_NOTES_PROMPT), model)
+        logged = [r["s"] for r in s.query(
+            """select coalesce(json_extract(d.data,'$.action_summary'), d.action) s from detections d
+               join events e on e.id=d.event_id where e.conversation_id=? and d.action != 'none' order by d.id""", (cid,))]
         user = build_notes_input(c["stream"], rows[-1]["thread_name"], rows, dict(prev) if prev else None, voices,
-                                 dict(cont) if cont else None)
+                                 dict(cont) if cont else None, catalog.prompt_block(s), logged)
         try:
             res = backend.classify(user)
             err, out = res.error, res.result
@@ -280,13 +316,18 @@ class Conversations:
                 s.conn.execute("""update conversations set state='noted', notes_id=?, noted_upto=?, stale=?, attempts=0,
                                   next_try=null, error=null where id=?""", (nid, newest, 1 if later else 0, cid))
                 log.info("notes for conversation %s: %s", cid, out.title)
-                return True
-            attempts = c["attempts"] + 1
-            s.conn.execute("update conversations set state=?, attempts=?, next_try=?, error=? where id=?",
-                           ("failed" if attempts >= MAX_ATTEMPTS else "queued", attempts,
-                            (now or time.time()) + RETRY_AFTER_S * attempts, err, cid))
-            log.warning("notes for conversation %s failed (attempt %s): %s", cid, attempts, err)
-            return False
+            else:
+                attempts = c["attempts"] + 1
+                s.conn.execute("update conversations set state=?, attempts=?, next_try=?, error=? where id=?",
+                               ("failed" if attempts >= MAX_ATTEMPTS else "queued", attempts,
+                                (now or time.time()) + RETRY_AFTER_S * attempts, err, cid))
+                log.warning("notes for conversation %s failed (attempt %s): %s", cid, attempts, err)
+                return False
+        if out.kind not in ("media", "dictation", "noise") and out.actions:
+            found = [(line_at(rows, a.at), a) for a in out.actions]
+            s.add_conversation_actions(cid, rows[-1]["thread_id"], backend.model, found, now or time.time())
+            log.info("conversation %s: %d actions", cid, len(found))
+        return True
 
     def rewrite(self, cid: int) -> bool:
         """Jack asked for fresh notes (new prompt, or words arrived late)."""

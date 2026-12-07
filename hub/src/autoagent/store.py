@@ -144,6 +144,16 @@ create table if not exists conversations (
     closed_at real
 );
 create index if not exists conversations_stream on conversations(stream, end_ts);
+-- The kinds of action and the areas of Jack's life the AI picks from (see catalog.py).
+create table if not exists catalog (
+    type text not null,                    -- action | area
+    name text not null,
+    description text not null default '',
+    status text not null,                  -- approved | proposed | rejected
+    created_at real not null,
+    primary key (type, name)
+);
+
 create table if not exists conversation_notes (
     id integer primary key,
     conversation_id integer not null references conversations(id),
@@ -243,9 +253,9 @@ class Store:
         if "dup_of" not in cols:  # set when another microphone already delivered the same words
             self.conn.execute("alter table events add column dup_of integer")
         tcols = {r[1] for r in self.conn.execute("pragma table_info(tasks)")}
-        for col in ("action", "action_summary", "agent_prompt", "rating", "topic_id", "rating_note"):  # actions: what the AI would do, and Jack's verdict
+        for col in ("action", "action_summary", "agent_prompt", "rating", "topic_id", "rating_note", "area", "conversation_id"):  # actions: what the AI would do, and Jack's verdict
             if tcols and col not in tcols:
-                self.conn.execute(f"alter table tasks add column {col} text")
+                self.conn.execute(f"alter table tasks add column {col} {'integer' if col.endswith('_id') else 'text'}")
         if tcols and "action" not in tcols:
             self.conn.execute("""update tasks set action=(select d.action from detections d where d.id=tasks.detection_id),
                                  agent_prompt=(select json_extract(d.data,'$.agent_prompt') from detections d where d.id=tasks.detection_id)""")
@@ -412,21 +422,42 @@ class Store:
                     [(run_id, i, MAX_ATTEMPTS) for i in event_ids],
                 )
             thread = self.conn.execute("select thread_id from runs where id=?", (run_id,)).fetchone()[0]
-            for eid, d in detections:
-                cur = self.conn.execute(
-                    """insert into detections (run_id, event_id, thread_id, created_at, intent_type, action, confidence, data)
-                       values (?,?,?,?,?,?,?,?)""",
-                    (run_id, eid, thread, now, d.intent_type, d.action, d.confidence, d.model_dump_json()),
+            self._insert_detections(run_id, thread, detections, now)
+
+    def _insert_detections(self, run_id: int, thread: str, detections: list, now: float,
+                           conversation_id: int | None = None) -> None:
+        """Log each detection; the confident ones become actions. Kinds and areas the catalog doesn't
+        have yet are proposed for Jack to review. Call inside a transaction."""
+        for eid, d in detections:
+            cur = self.conn.execute(
+                """insert into detections (run_id, event_id, thread_id, created_at, intent_type, action, confidence, data)
+                   values (?,?,?,?,?,?,?,?)""",
+                (run_id, eid, thread, now, d.intent_type, d.action, d.confidence, d.model_dump_json()),
+            )
+            if d.action != "none" and d.owner.lower() != "group" and d.confidence >= TASK_MIN_CONFIDENCE:
+                ev = self.conn.execute("select thread_name, speaker from events where id=?", (eid,)).fetchone()
+                self.conn.execute(
+                    """insert or ignore into tasks (detection_id, thread_id, thread_name, title, owner, intent_type,
+                       watch, people, created_at, action, action_summary, agent_prompt, area, conversation_id)
+                       values (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (cur.lastrowid, thread, ev["thread_name"], d.interpreted_intent, d.owner, d.intent_type,
+                     json.dumps(d.watch_keywords[:8]), json.dumps([ev["speaker"]]), now,
+                     d.action, d.action_summary, d.agent_prompt, d.area or None, conversation_id),
                 )
-                if d.action != "none" and d.owner.lower() != "group" and d.confidence >= TASK_MIN_CONFIDENCE:
-                    ev = self.conn.execute("select thread_name, speaker from events where id=?", (eid,)).fetchone()
-                    self.conn.execute(
-                        """insert or ignore into tasks (detection_id, thread_id, thread_name, title, owner, intent_type,
-                           watch, people, created_at, action, action_summary, agent_prompt) values (?,?,?,?,?,?,?,?,?,?,?,?)""",
-                        (cur.lastrowid, thread, ev["thread_name"], d.interpreted_intent, d.owner, d.intent_type,
-                         json.dumps(d.watch_keywords[:8]), json.dumps([ev["speaker"]]), now,
-                         d.action, d.action_summary, d.agent_prompt),
-                    )
+                for type_, name in (("action", d.action), ("area", d.area)):
+                    if name:
+                        self.conn.execute("""insert or ignore into catalog(type, name, status, created_at)
+                                             values(?,?,'proposed',?)""", (type_, name, now))
+
+    def add_conversation_actions(self, conversation_id: int, thread: str, model: str,
+                                 detections: list, now: float) -> int:
+        """Actions pulled from a whole conversation once it was over (see conversations.py)."""
+        with self._lock, self.conn:
+            run_id = self.conn.execute(
+                """insert into runs (thread_id, started_at, model, backend, latency_ms) values (?,?,?,'conversation',0)""",
+                (thread, now, model)).lastrowid
+            self._insert_detections(run_id, thread, detections, now, conversation_id)
+        return run_id
 
     def list_detections(self, limit: int = 200, min_conf: float = 0.0, untasked: bool = False) -> list[dict]:
         """Detections, newest first. `untasked`: only those that did not become an action."""

@@ -141,10 +141,24 @@ def test_only_owned_confident_detections_become_tasks(tmp_path):
     s.add_events([mic(1, "mac_mic", "a", T0), mic(2, "mac_mic", "b", T0 + 60), mic(3, "mac_mic", "c", T0 + 120)])
     group, weak, mine = det(1), det(2), det(3)
     group.owner, weak.confidence = "group", 0.4
+    for d in (group, weak, mine):
+        d.intent_type = "research_question"
     c = Classifier(s, Scripted(WindowResult(detections=[group, weak, mine])))
     c.classify_window(TID, s.pending_events(TID, 20), now=T0 + 200)
     assert len(s.query("select * from detections")) == 3   # all still in the activity log
     assert len(s.list_tasks()) == 1
+
+
+def test_live_speech_logs_only_research_the_rest_waits_for_the_end(tmp_path):
+    from test_tasks import det
+    s = Store(tmp_path / "a.db")
+    s.add_events([mic(1, "mac_mic", "i wonder how airlines price seats", T0), mic(2, "mac_mic", "ill send the deck", T0 + 60)])
+    wonder, promise = det(1), det(2)
+    wonder.intent_type, promise.intent_type = "research_question", "commitment"
+    b = Scripted(WindowResult(detections=[wonder, promise]))
+    Classifier(s, b).classify_window(TID, s.pending_events(TID, 20), now=T0 + 200)
+    assert [r["intent_type"] for r in s.query("select intent_type from detections")] == ["research_question"]
+    assert "ONLY RESEARCH HERE" in b.prompts[0] and "ACTION KINDS" in b.prompts[0]
 
 
 def test_dictation_is_labelled_with_the_ai_it_was_for(tmp_path):

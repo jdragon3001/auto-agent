@@ -18,7 +18,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 from autoagent.models import Event
-from autoagent import room, settings
+from autoagent import catalog, room, settings
 from autoagent.conversations import DEFAULT_NOTES_PROMPT, ConversationLoop, Conversations
 from autoagent.sources.imessage import IMessageSource
 from autoagent.store import Store
@@ -85,6 +85,13 @@ class DeviceStatusIn(BaseModel):
 class TaskUpdate(BaseModel):
     status: Literal["done", "dismissed", "open"]
     outcome: str | None = Field(default=None, max_length=2000)
+
+
+class CatalogIn(BaseModel):
+    type: Literal["action", "area"]
+    name: str = Field(min_length=1, max_length=80)
+    status: Literal["approved", "proposed", "rejected"]
+    description: str | None = Field(default=None, max_length=400)
 
 
 class RatingIn(BaseModel):
@@ -290,6 +297,23 @@ def create_app(store: Store, token: str) -> FastAPI:
         except ValueError as e:
             raise HTTPException(400, str(e))
         return settings.all_settings(store)
+
+    @app.get("/api/catalog", dependencies=[Depends(auth)])
+    def catalog_list():
+        """Kinds of action and areas, with how often each was used and how Jack rated those actions."""
+        catalog.seed(store)
+        use = {(r["type"], r["name"]): dict(r) for r in store.query(
+            """select 'action' type, action name, count(*) n, sum(rating='want') want, sum(rating='dont_want') dont_want
+               from tasks group by action union all
+               select 'area', area, count(*), sum(rating='want'), sum(rating='dont_want') from tasks
+               where area is not null group by area""")}
+        return [{**e, **{k: use.get((e["type"], e["name"]), {}).get(k) or 0 for k in ("n", "want", "dont_want")}}
+                for e in catalog.entries(store)]
+
+    @app.post("/api/catalog", dependencies=[Depends(auth)])
+    def catalog_decide(body: CatalogIn):
+        catalog.decide(store, body.type, body.name.strip(), body.status, body.description)
+        return {"ok": True}
 
     @app.get("/api/actions/summary", dependencies=[Depends(auth)])
     def actions_summary():

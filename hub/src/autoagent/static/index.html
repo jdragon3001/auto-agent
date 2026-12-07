@@ -184,24 +184,48 @@ function briefDetails(detId) {
   return det;
 }
 
+let areaFilter = "";
 async function loadTasks() {
-  const [open, done, dismissed, kinds] = await Promise.all([
-    ...["open", "done", "dismissed"].map(st => api(`/api/tasks?status=${st}&limit=300`)), api("/api/actions/summary")]);
+  const [open, done, dismissed, cat] = await Promise.all([
+    ...["open", "done", "dismissed"].map(st => api(`/api/tasks?status=${st}&limit=300`)), api("/api/catalog")]);
   const box = document.getElementById("tasks"); box.replaceChildren();
   const q = document.getElementById("q").value.toLowerCase();
-  const keep = t => !q || JSON.stringify(t).toLowerCase().includes(q);
+  const keep = t => (!q || JSON.stringify(t).toLowerCase().includes(q)) && (!areaFilter || (t.area || "") === areaFilter);
   const post = async (path, body) => { await api(path, { method: "POST", body: JSON.stringify(body) }); loadTasks(); };
-  const rate = (t, r, label) => el("button", { class: t.rating === r ? "on" : "",
-    onclick: () => post(`/api/tasks/${t.id}/rate`, { rating: t.rating === r ? null : r }) }, label);
   const status = (t, st, label) => el("button", { onclick: () => post(`/api/tasks/${t.id}`, { status: st }) }, label);
+  const rate = (t, r, label) => el("button", { class: t.rating === r ? "on" : "",
+    onclick: () => post(`/api/tasks/${t.id}/rate`, { rating: t.rating === r ? null : r, note: t.rating_note || "" }) }, label);
   const name = a => (a || "?").replaceAll("_", " ");
+  const areaPill = t => t.area ? el("span", { class: "pill" }, t.area) : null;
 
-  // Every kind of action the AI has imagined so far, and how you rated them: the list to decide what to build.
-  if (kinds.length) {
-    const tbl = el("table", { class: "kinds" }, el("tr", {}, el("th", {}, "action the AI imagined"), el("th", {}, "times"), el("th", {}, "👍"), el("th", {}, "👎")),
-      ...kinds.map(k => el("tr", {}, el("td", {}, name(k.action)), el("td", {}, String(k.n)), el("td", {}, String(k.want || 0)), el("td", {}, String(k.dont_want || 0)))));
-    box.append(el("details", {}, el("summary", {}, `Kinds of actions (${kinds.length})`), tbl));
-  }
+  // The catalog: kinds of action and areas the AI picks from. New ones it invents wait here for a yes or no.
+  const decide = (e, st) => post("/api/catalog", { type: e.type, name: e.name, status: st });
+  const row = e => el("tr", { class: e.status === "rejected" ? "low" : "" },
+    el("td", {}, name(e.name)), el("td", { class: "muted" }, e.description || ""), el("td", {}, String(e.n)),
+    el("td", {}, `👍${e.want} 👎${e.dont_want}`),
+    el("td", { class: "actions" }, e.status !== "approved" ? el("button", { onclick: () => decide(e, "approved") }, "✓ keep") : null,
+      e.status !== "rejected" ? el("button", { onclick: () => decide(e, "rejected") }, "✗ don't use") : null));
+  const table = (type, title) => {
+    const rows = cat.filter(e => e.type === type);
+    const proposed = rows.filter(e => e.status === "proposed");
+    return el("div", {}, el("h4", {}, title + (proposed.length ? ` · ${proposed.length} new for you to review` : "")),
+      el("table", { class: "kinds" }, el("tr", {}, ...["", "", "used", "rated", ""].map(h => el("th", {}, h))),
+        ...[...proposed, ...rows.filter(e => e.status !== "proposed")].map(row)));
+  };
+  const newArea = el("input", { placeholder: "add an area, e.g. Gravity", style: "width:180px" });
+  const newDesc = el("input", { placeholder: "what it is, in a line", style: "flex:1" });
+  const pending = cat.filter(e => e.status === "proposed").length;
+  box.append(el("details", {}, el("summary", {}, `Kinds of actions and areas${pending ? ` (${pending} new to review)` : ""}`),
+    el("div", { class: "muted" }, "The AI picks from these and may suggest new ones; keep the ones you want it to use."),
+    table("action", "Kinds of actions"), table("area", "Areas"),
+    el("div", { class: "row2" }, newArea, newDesc, el("button", { onclick: () => newArea.value.trim() &&
+      post("/api/catalog", { type: "area", name: newArea.value, status: "approved", description: newDesc.value }) }, "add area"))));
+  const areas = [...new Set([...cat.filter(e => e.type === "area" && e.status !== "rejected").map(e => e.name),
+                             ...open.map(t => t.area).filter(Boolean)])];
+  const pick = el("select", {}, el("option", { value: "" }, "all areas"), ...areas.map(a => el("option", { value: a }, a)));
+  pick.value = areaFilter;
+  pick.addEventListener("change", () => { areaFilter = pick.value; loadTasks(); });
+  box.append(el("div", { class: "row2" }, el("span", { class: "muted" }, "Show"), pick));
   box.append(el("h3", {}, `Open (${open.length}): would you want the AI to do this?`));
   // 👍/👎 plus a note on why: the note is kept with the rating, saved when the box loses focus.
   const wantIt = t => {
@@ -212,7 +236,7 @@ async function loadTasks() {
     return [r("want", "👍 want this"), r("dont_want", "👎 don't want"), why];
   };
   for (const t of open.filter(keep)) box.append(el("div", { class: "card" },
-    el("div", { class: "meta" }, el("span", { class: "pill" }, name(t.action)), el("span", {}, fmt(t.created_at)), el("span", {}, t.thread_name || ""),
+    el("div", { class: "meta" }, el("span", { class: "pill" }, name(t.action)), areaPill(t), el("span", {}, fmt(t.created_at)), el("span", {}, t.thread_name || ""),
       t.owner && t.owner !== "me" ? el("span", {}, "owed by " + t.owner) : null,
       t.verdict ? el("span", {}, t.verdict === "correct" ? "heard ✓" : t.verdict === "wrong" ? "heard ✗" : "heard ~") : null),
     el("div", { class: "intent" }, t.action_summary || t.title),

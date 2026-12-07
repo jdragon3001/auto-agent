@@ -82,7 +82,8 @@ Keep a running picture of each ongoing matter in {OWNER_NAME}'s life: something 
 - quote: copy the exact words from the item (no paraphrase).
 - interpreted_intent: one sentence, with pronouns and references resolved from context ("the plant" -> "the closing plant Sam called about").
 - owner: "me", or the name of the person who owes {OWNER_NAME} something. Never "group".
-- action: the action an AI agent would take for {OWNER_NAME}, named freely as a general kind in 1-3 snake_case words (order_product, research, draft_email, build_lead_list), never with the topic in it; the specifics go in action_summary. Don't limit yourself to obvious ones: imagine the most useful thing a capable assistant with access to the web, email, calendar, messages, files, shopping and code could actually do (research, draft_email, add_todo, calendar_hold, order_on_amazon, compare_quotes, build_lead_list, fill_out_form, book_table...). Adding a to-do is right only when the work truly needs {OWNER_NAME} personally.
+- action: the kind of action, from ACTION KINDS when one fits. When none does, imagine the most useful thing a capable assistant with the web, email, calendar, messages, files, shopping and code could do, and name it as a new general kind in 1-3 snake_case words (order_product, build_lead_list), never with the topic in it; {OWNER_NAME} reviews new kinds. The specifics go in action_summary. A to-do is right only when the work truly needs {OWNER_NAME} personally.
+- area: the AREA it belongs to, by its exact name (Personal, or a project). A new name only for a clearly new project.
 - action_summary: always filled: one line starting with a verb: exactly what the AI would do and deliver ("Research Stripe's international card fees and send Jack a 3-line summary", "Draft a text to Derek attaching the Orbit pricing sheet").
 - tools_needed: concrete tools from: web_search, web_fetch, gmail, calendar, reminders, notion, linear, imessage_send, slack_send, contacts, drive, github, browser, maps, finance_data, code_exec. Add a new short name only if none fit.
 - agent_prompt: a self-contained instruction an agent could run with no other context. Empty string when action is none.
@@ -124,10 +125,15 @@ def build_user_prompt(
     already_logged: list[str],
     open_tasks: list[dict] | None = None,
     open_topics: list[dict] | None = None,
+    catalog: str = "",
+    only: str = "",
 ) -> str:
     now_ts = new[-1]["ts"] if new else datetime.now().timestamp()
-    lines = [f"NOW: {datetime.fromtimestamp(now_ts).strftime('%A %Y-%m-%d %H:%M')}",
-             f"CONVERSATION: {thread_name or 'unknown'} (source: {source})"]
+    lines = ([catalog, ""] if catalog else []) + [
+        f"NOW: {datetime.fromtimestamp(now_ts).strftime('%A %Y-%m-%d %H:%M')}",
+        f"CONVERSATION: {thread_name or 'unknown'} (source: {source})"]
+    if only:
+        lines.append(only)
     if already_logged:
         lines.append("\nALREADY LOGGED:")
         lines += [f"- {a}" for a in already_logged]

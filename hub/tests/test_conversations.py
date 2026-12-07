@@ -19,8 +19,9 @@ SENTENCE = "we should price the camp app at forty dollars a month and offer a fr
 class Writer:
     """Notes backend stand-in: records every call, can fail on demand, can run a hook mid-write."""
 
-    def __init__(self, fail=0, during=None):
+    def __init__(self, fail=0, during=None, actions=(), kind="conversation"):
         self.calls, self.systems, self.fail, self.during = [], [], fail, during
+        self.actions, self.kind = list(actions), kind
         self.model = "scripted"
 
     def factory(self, system, model):
@@ -34,8 +35,8 @@ class Writer:
         if self.fail:
             self.fail -= 1
             return ClassifyResult(None, {}, 1, "scripted", "boom")
-        return ClassifyResult(NotesResult(title=f"notes {len(self.calls)}", kind="conversation", summary="s",
-                                          notes="n"), {}, 1, "scripted")
+        return ClassifyResult(NotesResult(title=f"notes {len(self.calls)}", kind=self.kind, summary="s",
+                                          notes="n", actions=self.actions), {}, 1, "scripted")
 
 
 def say(s, i, ts, text=SENTENCE, source="mac_mic", received=None, thread=None, **meta):
