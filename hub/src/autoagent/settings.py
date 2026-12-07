@@ -11,6 +11,10 @@ SPEC = {
     # below this many words a conversation keeps its transcript but gets no notes
     "notes_min_words": ("120", lambda v: str(min(5000, max(0, int(v))))),
     "notes_model": ("claude-sonnet-5-5", lambda v: _one_of(v, ("claude-sonnet-5-5", "claude-haiku-5-5", "claude-opus-5-5"))),
+    # while people keep talking, look for a change of subject after this much new talk
+    "split_check_minutes": ("10", lambda v: str(min(60, max(3, int(v))))),
+    # never cut off a piece of conversation shorter than this
+    "split_min_minutes": ("3", lambda v: str(min(30, max(1, int(v))))),
     # how alike a voice must sound to a known person's before it is named after them (cosine, 0-1)
     "speaker_match_threshold": ("0.65", lambda v: str(min(0.95, max(0.3, float(v))))),
     # where finished research will go once actions are switched on (stored now, used later)

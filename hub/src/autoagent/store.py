@@ -248,7 +248,8 @@ class Store:
         if "speaker_cluster" not in cols:
             self.conn.execute("alter table events add column speaker_cluster text")
         ccols = {r[1] for r in self.conn.execute("pragma table_info(conversations)")}
-        for col, typ in (("speakers_error", "text"), ("diarized_at", "real")):
+        for col, typ in (("speakers_error", "text"), ("diarized_at", "real"), ("title", "text"), ("continues_id", "integer"),
+                         ("checked_upto", "real"), ("closed_by", "text")):
             if col not in ccols:
                 self.conn.execute(f"alter table conversations add column {col} {typ}")
         if "conversation_id" not in cols:

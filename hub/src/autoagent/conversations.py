@@ -28,6 +28,7 @@ from pydantic import BaseModel, Field
 from autoagent import settings
 from autoagent.classifier import OWNER_NAME, default_backend, spoken_to
 from autoagent.redact import redact
+from autoagent.segmenting import Segmenter
 from autoagent.speakers import Speakers
 from autoagent.store import Store
 
@@ -112,7 +113,7 @@ VOICES_NOTE = (f"Speakers were told apart by voice on this Mac: names are recogn
 
 
 def build_notes_input(stream: str, thread_name: str | None, rows: list, previous: dict | None,
-                      voices: dict[str, dict] | None = None) -> str:
+                      voices: dict[str, dict] | None = None, continues: dict | None = None) -> str:
     voices = voices or {}
     start, end = rows[0]["ts"], rows[-1]["ts"]
     lines = [f"SOURCE: {source_line(stream, thread_name)}" + (f" {VOICES_NOTE}" if voices else ""),
@@ -122,6 +123,10 @@ def build_notes_input(stream: str, thread_name: str | None, rows: list, previous
         gap = round((start - previous["end_ts"]) / 60)
         lines.append(f"EARLIER IN THE SAME PLACE (ended {gap} min before; may be the same people or subject): "
                      f"{previous['title']}: {previous['summary']}")
+    if continues:
+        lines.append(f"PICKS UP AN EARLIER CONVERSATION from {datetime.fromtimestamp(continues['start_ts']).strftime('%H:%M')} "
+                     f"(write these notes on what is new here, and say it continues that one): "
+                     f"{continues['title']}: {continues['summary']}")
     body = [f"[{datetime.fromtimestamp(r['ts']).strftime('%H:%M:%S')}] "
             f"{voices[r['speaker_cluster']]['label'] if r['speaker_cluster'] in voices else r['speaker']}"
             f"{spoken_to(r)}: {redact(r['text'])}" for r in rows]
@@ -137,10 +142,12 @@ def _backend(system: str, model: str):
 
 
 class Conversations:
-    def __init__(self, store: Store, backend_factory=_backend, speakers: Speakers | None = None):
+    def __init__(self, store: Store, backend_factory=_backend, speakers: Speakers | None = None,
+                 segmenter: Segmenter | None = None):
         self.store = store
         self.backend_factory = backend_factory
         self.speakers = speakers or Speakers(store)
+        self.segmenter = segmenter or Segmenter(store)
 
     def quiet_s(self) -> float:
         return int(settings.get(self.store, "notes_quiet_minutes")) * 60
@@ -169,7 +176,8 @@ class Conversations:
                 else:
                     cid = c["id"]
                     state = c["state"]
-                    if state in ("short", "queued", "noted"):  # it wasn't over after all: wait for quiet again
+                    # it wasn't over after all: wait for quiet again (unless it ended because the subject changed)
+                    if state in ("short", "queued", "noted") and c["closed_by"] != "topic":
                         state = "open"
                     s.conn.execute(
                         """update conversations set start_ts=min(start_ts,?), end_ts=max(end_ts,?),
@@ -180,13 +188,27 @@ class Conversations:
                 s.conn.execute("update events set conversation_id=? where id=?", (cid, r["id"]))
         return len(rows)
 
+    def split_by_subject(self, now: float) -> int:
+        """While talk goes on, cut a conversation where the subject changed (see segmenting.py)."""
+        made = 0
+        for c in self.store.query("select * from conversations where state='open'"):
+            if self.segmenter.due(c, now):
+                made += len(self.segmenter.check(c["id"], now))
+        return made
+
     def close_quiet(self, now: float) -> int:
-        """Conversations nobody has added to for the quiet window are over: queue their notes."""
+        """Conversations nobody has added to for the quiet window, or cut off by a change of
+        subject, are over: queue their notes."""
         q = self.quiet_s()
         min_words = int(settings.get(self.store, "notes_min_words"))
+        quiet = "state='open' and end_ts <= ? and last_received <= ?"
+        for c in self.store.query(f"select * from conversations where {quiet}", (now - q, now - q)):
+            if self.segmenter.due(c, now, final=True):   # the last stretch may hold a change of subject too
+                self.segmenter.check(c["id"], now, final=True)
+        self.store.execute(f"update conversations set state='closing', closed_at=? where {quiet}", (now, now - q, now - q))
         closed = 0
         for c in self.store.query("""select id, notes_id, coalesce(noted_upto, 0) upto from conversations
-                                     where state='open' and end_ts <= ? and last_received <= ?""", (now - q, now - q)):
+                                     where state='closing'"""):
             texts = self.store.query("""select text from events where conversation_id=? and dup_of is null and id > ?
                                         and coalesce(skip,'') != 'to_agent'""", (c["id"], c["upto"]))
             n = sum(words(t["text"]) for t in texts)
@@ -194,8 +216,7 @@ class Conversations:
                 state = "queued"
             else:  # too little to write notes on, or too little new since the notes were written
                 state = "noted" if c["notes_id"] else "short"
-            self.store.execute("update conversations set state=?, closed_at=? where id=? and state='open'",
-                               (state, now, c["id"]))
+            self.store.execute("update conversations set state=? where id=? and state='closing'", (state, c["id"]))
             closed += 1
         return closed
 
@@ -231,10 +252,14 @@ class Conversations:
             """select c.end_ts, n.title, n.summary from conversations c join conversation_notes n on n.id=c.notes_id
                where c.stream=? and c.end_ts < ? and c.end_ts >= ? order by c.end_ts desc limit 1""",
             (c["stream"], c["start_ts"], c["start_ts"] - PREVIOUS_WITHIN_S))), None)
+        cont = next(iter(s.query(
+            """select c.start_ts, coalesce(n.title, c.title) title, coalesce(n.summary, '') summary from conversations c
+               left join conversation_notes n on n.id=c.notes_id where c.id=?""", (c["continues_id"] or -1,))), None)
         prompt = s.prompt("notes")
         model = settings.get(s, "notes_model")
         backend = self.backend_factory(FRAME + (prompt["body"] if prompt else DEFAULT_NOTES_PROMPT), model)
-        user = build_notes_input(c["stream"], rows[-1]["thread_name"], rows, dict(prev) if prev else None, voices)
+        user = build_notes_input(c["stream"], rows[-1]["thread_name"], rows, dict(prev) if prev else None, voices,
+                                 dict(cont) if cont else None)
         try:
             res = backend.classify(user)
             err, out = res.error, res.result
@@ -274,6 +299,7 @@ class Conversations:
     def tick(self, now: float | None = None) -> None:
         now = now or time.time()
         self.assign()
+        self.split_by_subject(now)
         self.close_quiet(now)
         self.write_next(now)
         self.speakers.sweep(now, self.quiet_s())
@@ -285,6 +311,11 @@ class Conversations:
         d["highlights"], d["people"] = json.loads(d["highlights"]), json.loads(d["people"])
         d["grade"] = self.store.grade("notes", d["id"])
         return d
+
+    def _link(self, cid: int | None) -> dict | None:
+        r = self.store.query("""select c.id, c.start_ts, coalesce(n.title, c.title) title from conversations c
+                                left join conversation_notes n on n.id=c.notes_id where c.id=?""", (cid or -1,))
+        return dict(r[0]) if r else None
 
     def _label(self, c) -> str:
         if c["stream"] == "room":
@@ -305,6 +336,7 @@ class Conversations:
             d["closes_at"] = max(c["end_ts"], c["last_received"]) + q if c["state"] == "open" else None
             n = self.store.query("select * from conversation_notes where id=?", (c["notes_id"],)) if c["notes_id"] else []
             d["notes"] = self._notes(n[0]) if n else None
+            d["continues"] = self._link(c["continues_id"])
             d["n_actions"] = self.store.query(
                 """select count(*) from tasks t join detections dt on dt.id=t.detection_id join events e on e.id=dt.event_id
                    where e.conversation_id=?""", (c["id"],))[0][0]
@@ -317,6 +349,9 @@ class Conversations:
             return None
         d = dict(c[0])
         d["label"] = self._label(c[0])
+        d["continues"] = self._link(c[0]["continues_id"])
+        d["continued_by"] = [self._link(r["id"]) for r in self.store.query(
+            "select id from conversations where continues_id=? order by start_ts", (cid,))]
         voices = self.speakers.labels(cid)
         d["speakers"] = sorted(voices.values(), key=lambda v: v["label"])
         d["transcript"] = [{"id": r["id"], "ts": r["ts"], "text": r["text"], "cluster": r["speaker_cluster"],

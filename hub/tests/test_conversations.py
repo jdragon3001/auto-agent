@@ -7,6 +7,7 @@ from autoagent.classifier import ClassifyResult
 from autoagent.conversations import Conversations, NotesResult
 from autoagent.models import Event
 from autoagent.server import create_app
+from autoagent.segmenting import Segmenter, SegmentResult
 from autoagent.speakers import Speakers
 from autoagent.store import Store
 
@@ -52,6 +53,12 @@ def talk(s, start, minutes, every=30, first=0, **kw):
     return start + (n - 1) * every
 
 
+class NoSplit:
+    """Subject checker stand-in: never finds a change of subject."""
+    def classify(self, prompt):
+        return ClassifyResult(SegmentResult(title="talk"), {}, 1, "scripted")
+
+
 def no_audio(start, end):
     raise RuntimeError("no kept audio")
 
@@ -59,7 +66,7 @@ def no_audio(start, end):
 def setup(tmp_path, **kw):
     s = Store(tmp_path / "a.db")
     w = Writer(**kw)
-    return s, Conversations(s, w.factory, Speakers(s, no_audio, tmp_path / "audio")), w
+    return s, Conversations(s, w.factory, Speakers(s, no_audio, tmp_path / "audio"), Segmenter(s, NoSplit)), w
 
 
 def states(s):

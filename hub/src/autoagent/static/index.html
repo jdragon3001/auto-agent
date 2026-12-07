@@ -249,7 +249,7 @@ async function loadFeed() {
 
 // ---- Conversations: transcript + notes per conversation, graded, with an editable notes prompt ----
 let openConv = null;          // id of the conversation shown in full, or null for the list
-const STATE_TEXT = { open: "in progress", short: "too short for notes", queued: "notes queued", writing: "writing notes…",
+const STATE_TEXT = { closing: "ending", open: "in progress", short: "too short for notes", queued: "notes queued", writing: "writing notes…",
                      noted: "notes", failed: "notes failed" };
 const mins = (a, b) => Math.max(1, Math.round((b - a) / 60));
 const clock = ts => new Date(ts * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
@@ -296,7 +296,8 @@ async function loadConvs() {
         n && n.kind !== "conversation" ? el("span", { class: "pill" }, n.kind) : null,
         c.n_actions ? el("span", {}, `${c.n_actions} action${c.n_actions > 1 ? "s" : ""}`) : null,
         n && n.grade ? el("span", {}, n.grade.verdict === "good" ? "👍" : "👎") : null),
-      el("div", { class: "intent" }, n ? n.title : ""),
+      el("div", { class: "intent" }, n ? n.title : (c.title || "")),
+      c.continues ? el("div", { class: "muted" }, `↩ continues “${c.continues.title}” from ${clock(c.continues.start_ts)}`) : null,
       n ? el("div", {}, n.summary) : null));
   }
   if (!rows.length) box.append(el("p", { class: "muted" }, "No conversations yet. They appear as soon as anyone speaks."));
@@ -324,6 +325,10 @@ async function showConv(id) {
     el("h3", {}, `${c.label} · ${new Date(c.start_ts * 1000).toLocaleString([], { weekday: "short", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })} – ${clock(c.end_ts)} (${mins(c.start_ts, c.end_ts)} min)`),
     el("div", { class: "meta" }, el("span", { class: "pill " + c.state }, statusLine({ ...c, notes: cur, closes_at: null })),
       ["noted", "failed", "short"].includes(c.state) ? el("button", { onclick: () => post(`/api/conversations/${id}/rewrite`) }, cur ? "↻ rewrite notes with the current prompt" : "write notes anyway") : null),
+    c.continues ? el("div", { class: "back", onclick: () => { openConv = c.continues.id; showConv(c.continues.id); } },
+      `↩ continues “${c.continues.title}” from ${clock(c.continues.start_ts)}`) : null,
+    ...c.continued_by.map(l => el("div", { class: "back", onclick: () => { openConv = l.id; showConv(l.id); } },
+      `↪ picked back up at ${clock(l.start_ts)}: “${l.title}”`)),
     cur ? notesCard(cur) : null,
     speakersCard(c, post),
     c.actions.length ? el("div", { class: "card" }, el("h4", {}, "Actions the AI logged here"),

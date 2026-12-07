@@ -9,7 +9,8 @@ from autoagent.models import Event
 from autoagent.server import create_app
 from autoagent.speakers import Speakers, best_match, line_voices
 from autoagent.store import Store
-from test_conversations import Writer
+from autoagent.segmenting import Segmenter
+from test_conversations import NoSplit, Writer
 
 T0 = time.mktime((2026, 12, 5, 20, 0, 0, 0, 0, -1))
 MIN = 60
@@ -51,7 +52,7 @@ def conversation(s, first=0, n=30, dictated=(), start=T0):
 def setup(tmp_path, diarizer):
     s = Store(tmp_path / "a.db")
     w = Writer()
-    return s, Conversations(s, w.factory, Speakers(s, diarizer, tmp_path / "audio")), w
+    return s, Conversations(s, w.factory, Speakers(s, diarizer, tmp_path / "audio"), Segmenter(s, NoSplit)), w
 
 
 def test_each_line_takes_the_voice_it_overlaps_most():
