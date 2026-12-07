@@ -79,6 +79,34 @@ func processName(_ pid: pid_t) -> String? {
     return proc_name(pid, &buf, UInt32(buf.count)) > 0 ? String(cString: buf) : nil
 }
 
+/// The app in front (owner of the frontmost normal window). Owner names need no screen-recording permission.
+func frontmostApp() -> String? {
+    guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+            as? [[String: Any]] else { return nil }
+    return list.first { ($0[kCGWindowLayer as String] as? Int) == 0 }?[kCGWindowOwnerName as String] as? String
+}
+
+/// Which command-line AI agents (claude, codex...) are running right now.
+func runningCLIAgents() -> [String] {
+    var pids = [pid_t](repeating: 0, count: 8192)
+    let n = proc_listallpids(&pids, Int32(pids.count * MemoryLayout<pid_t>.size))
+    guard n > 0 else { return [] }
+    return Array(Set(pids.prefix(Int(n)).compactMap(cliAgentName)))
+}
+
+/// "claude", "codex"... for a command-line agent process, judged by its executable path. Claude Code's
+/// binary is named after its version (~/.local/share/claude/versions/2.1.x); tools bundled inside an
+/// app (ChatGPT ships a codex helper) are not someone's terminal session.
+func cliAgentName(_ pid: pid_t) -> String? {
+    var buf = [CChar](repeating: 0, count: 4096)
+    guard proc_pidpath(pid, &buf, UInt32(buf.count)) > 0 else { return nil }
+    let path = String(cString: buf)
+    if path.contains(".app/") { return nil }
+    if path.contains("/claude/versions/") { return "claude" }
+    let name = (path as NSString).lastPathComponent
+    return cliAgents[name] != nil ? name : nil
+}
+
 // MARK: - capture both sides of a call
 
 func pcmBuffer(_ sb: CMSampleBuffer) -> AVAudioPCMBuffer? {
@@ -244,8 +272,13 @@ final class RoomMic: @unchecked Sendable {
         await t?.stop()
     }
 
-    /// Whether a dictation tool or AI voice app is using the mic right now (sampled every second).
-    func sampleAgentVoice(_ active: Bool) { lock.withLock { voice.sample(active: active, at: Date()) } }
+    /// The dictation tool or AI voice app using the mic right now, if any (sampled every second).
+    /// Where the words are aimed is looked up once, when the dictation starts.
+    func sampleAgentVoice(_ tool: String?) {
+        let starting = tool != nil && !lock.withLock { voice.isOpen }
+        let target = starting ? agentTarget(tool: tool!, front: frontmostApp(), running: runningCLIAgents()) : nil
+        lock.withLock { voice.sample(target: tool == nil ? nil : (target ?? "via \(tool!)"), at: Date()) }
+    }
 
     /// Restart at most every 10 s (device changes, sleep/wake and analyzer crashes stop the engine).
     var mayRestart: Bool { lock.withLock { Date().timeIntervalSince(lastStart) > 10 } }
@@ -253,9 +286,9 @@ final class RoomMic: @unchecked Sendable {
     private func deliver(_ seg: TranscriptSegment) {
         let ms = Int(seg.startedAt.timeIntervalSince1970 * 1000)
         // Said while dictating to an AI (Vowen, Claude, ChatGPT...): keep as context, the hub makes no tasks from it.
-        let toAgent = lock.withLock { voice.covers(start: seg.startedAt, end: seg.endedAt) }
-        let meta: [String: String]? = toAgent ? ["to_agent": "true"] : nil
-        let tag = toAgent ? " [to AI]" : ""
+        let target = lock.withLock { voice.target(start: seg.startedAt, end: seg.endedAt) }
+        let meta: [String: String]? = target.map { ["to_agent": "true", "agent": $0] }
+        let tag = target.map { " [to \($0)]" } ?? ""
         switch route {
         case .room:
             let day = { let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd"; return f.string(from: seg.startedAt) }()
@@ -322,7 +355,7 @@ var tick = 0
 while true {
     let all = micUsers()
     let users = all.filter { !isAgentVoice($0) }  // dictation / AI voice is never a call
-    roomMic.sampleAgentVoice(all.count != users.count)
+    roomMic.sampleAgentVoice(all.lazy.compactMap(agentVoiceTool).first)
     if let ev = detector.sample(users, at: Date()) {
         switch ev {
         case .started(let apps):

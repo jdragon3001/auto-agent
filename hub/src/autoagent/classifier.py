@@ -101,6 +101,17 @@ def _clip(text: str) -> str:
     return text if len(text) <= ITEM_MAX_CHARS else text[:ITEM_MAX_CHARS] + " …[trimmed]"
 
 
+def spoken_to(e) -> str:
+    """' (to Claude Code in Ghostty, via Vowen)' for words dictated to an AI, else ''."""
+    if e["skip"] != "to_agent":
+        return ""
+    try:
+        agent = json.loads(e["meta"] or "{}").get("agent")
+    except (ValueError, TypeError, KeyError, IndexError):
+        agent = None
+    return f" (to {agent})" if agent else " (to an AI assistant)"
+
+
 def _fmt_ts(ts: float) -> str:
     return datetime.fromtimestamp(ts).strftime("%a %Y-%m-%d %H:%M")
 
@@ -133,7 +144,7 @@ def build_user_prompt(
             lines.append(f"[topic {t['id']}] {redact(t['title'])} ({t['state']}, {where}): {redact(t['status'])}{wait}")
     if context:
         lines.append("\nCONTEXT:")
-        lines += [f"[c] {_fmt_ts(e['ts'])} {e['speaker']}{' (to an AI assistant)' if e.get('skip') == 'to_agent' else ''}: "
+        lines += [f"[c] {_fmt_ts(e['ts'])} {e['speaker']}{spoken_to(e) if 'skip' in e else ''}: "
               f"{_clip(e['text'])}" for e in context]
     lines.append("\nNEW:")
     lines += [f"[{i}] {_fmt_ts(e['ts'])} {e['speaker']}: {_clip(e['text'])}" for i, e in enumerate(new, 1)]

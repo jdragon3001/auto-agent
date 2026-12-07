@@ -26,7 +26,7 @@ from typing import Literal
 from pydantic import BaseModel, Field
 
 from autoagent import settings
-from autoagent.classifier import OWNER_NAME, default_backend
+from autoagent.classifier import OWNER_NAME, default_backend, spoken_to
 from autoagent.redact import redact
 from autoagent.store import Store
 
@@ -75,7 +75,7 @@ DEFAULT_NOTES_PROMPT = f"""Write notes {OWNER_NAME} will actually reread. He wan
 Reading the transcript
 - It is speech recognition: expect misheard words, no punctuation and, in room audio, no speaker names. Fix obvious mishearings from context; never invent content.
 - Room audio can include TV, videos and people nearby. If most of it is media or background, set kind to media or noise, write a one-line summary and leave notes empty.
-- Lines marked "(to an AI assistant)" are {OWNER_NAME} dictating to an AI tool. Mention them only where they matter to the conversation.
+- Lines marked "(to ...)" , e.g. "(to Claude Code in Ghostty, via Vowen)", are {OWNER_NAME} dictating to that AI tool, not talking to a person. Mention them only where they matter to the conversation, and say which tool when you do.
 
 What to write
 - summary: one or two sentences: who (if known), what it was about, and what came out of it.
@@ -109,7 +109,7 @@ def build_notes_input(stream: str, thread_name: str | None, rows: list, previous
         lines.append(f"EARLIER IN THE SAME PLACE (ended {gap} min before; may be the same people or subject): "
                      f"{previous['title']}: {previous['summary']}")
     body = [f"[{datetime.fromtimestamp(r['ts']).strftime('%H:%M:%S')}] {r['speaker']}"
-            f"{' (to an AI assistant)' if r['skip'] == 'to_agent' else ''}: {redact(r['text'])}" for r in rows]
+            f"{spoken_to(r)}: {redact(r['text'])}" for r in rows]
     text = "\n".join(body)
     if len(text) > MAX_TRANSCRIPT_CHARS:
         half = MAX_TRANSCRIPT_CHARS // 2
@@ -186,7 +186,7 @@ class Conversations:
     # --- notes ---------------------------------------------------------------------------
 
     def transcript(self, cid: int) -> list:
-        return self.store.query("""select id, thread_id, thread_name, source, speaker, text, ts, skip from events
+        return self.store.query("""select id, thread_id, thread_name, source, speaker, text, ts, skip, meta from events
                                    where conversation_id=? and dup_of is null order by ts, id""", (cid,))
 
     def write_next(self, now: float) -> int | None:
@@ -294,7 +294,7 @@ class Conversations:
         d = dict(c[0])
         d["label"] = self._label(c[0])
         d["transcript"] = [{"id": r["id"], "ts": r["ts"], "speaker": r["speaker"], "text": r["text"],
-                            "to_agent": r["skip"] == "to_agent"} for r in self.transcript(cid)]
+                            "to_agent": spoken_to(r).strip(" ()") or None} for r in self.transcript(cid)]
         d["versions"] = [self._notes(n) for n in self.store.query(
             "select * from conversation_notes where conversation_id=? order by id desc", (cid,))]
         d["actions"] = [dict(r) for r in self.store.query(

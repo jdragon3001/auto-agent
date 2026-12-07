@@ -145,3 +145,17 @@ def test_only_owned_confident_detections_become_tasks(tmp_path):
     c.classify_window(TID, s.pending_events(TID, 20), now=T0 + 200)
     assert len(s.query("select * from detections")) == 3   # all still in the activity log
     assert len(s.list_tasks()) == 1
+
+
+def test_dictation_is_labelled_with_the_ai_it_was_for(tmp_path):
+    from autoagent.classifier import build_user_prompt
+    s = Store(tmp_path / "a.db")
+    told = mic(1, "mac_mic", "make the tests pass", T0)
+    told.meta = {"to_agent": "true", "agent": "Claude Code in Ghostty, via Vowen"}
+    plain = mic(2, "mac_mic", "should we get pizza", T0 + 5)
+    plain.meta = {"to_agent": "true"}   # older recorder builds sent no target
+    s.add_events([told, plain, mic(3, "mac_mic", "I'll call mom tonight", T0 + 60)])
+    ctx = [dict(r) for r in s.context_events(TID, T0 + 30, T0 - 30, 10)]
+    p = build_user_prompt("Room", "mac_mic", ctx, [dict(r) for r in s.pending_events(TID, 5)], [])
+    assert "mic (to Claude Code in Ghostty, via Vowen): make the tests pass" in p
+    assert "mic (to an AI assistant): should we get pizza" in p
