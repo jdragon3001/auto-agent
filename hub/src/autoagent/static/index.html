@@ -341,7 +341,8 @@ async function showConv(id) {
     el("div", { class: "intent" }, n.title), el("div", {}, n.summary),
     n.highlights.length ? el("div", {}, el("h4", {}, "You flagged"), ...n.highlights.map(h => el("div", { class: "quote" }, `“${h.quote}” — ${h.why}`))) : null,
     md(n.notes), grade(n));
-  box.replaceChildren(
+  // replaceChildren prints a null as the text "null"; el() skips them, this doesn't
+  box.replaceChildren(...[
     el("div", { class: "row2" }, el("span", { class: "back", onclick: () => { openConv = null; loadConvs(); } }, "← all conversations")),
     el("h3", {}, `${c.label} · ${new Date(c.start_ts * 1000).toLocaleString([], { weekday: "short", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })} – ${clock(c.end_ts)} (${mins(c.start_ts, c.end_ts)} min)`),
     el("div", { class: "meta" }, el("span", { class: "pill " + c.state }, statusLine({ ...c, notes: cur, closes_at: null })),
@@ -358,12 +359,13 @@ async function showConv(id) {
     older.length ? el("details", {}, el("summary", {}, `Earlier versions of these notes (${older.length})`), ...older.map(notesCard)) : null,
     el("details", { open: "" }, el("summary", {}, `Full transcript (${c.transcript.length} lines)`),
       ...c.transcript.map(t => el("div", { class: "tline" + (t.to_agent ? " agent" : "") }, el("span", { class: "muted" }, clock(t.ts)),
-        el("span", {}, (t.speaker !== "mic" ? t.speaker + ": " : "") + (t.to_agent ? `(${t.to_agent}) ` : "") + t.text)))));
+        el("span", {}, (t.speaker !== "mic" ? t.speaker + ": " : "") + (t.to_agent ? `(${t.to_agent}) ` : "") + t.text))))].filter(x => x != null));
 }
 
 // Who spoke: voices told apart on this Mac. Naming one teaches the hub that person's voice.
 function speakersCard(c, post) {
   if (!c.speakers || !c.speakers.length) {
+    if (c.stream.startsWith("phone_room")) return el("div", { class: "muted" }, "Speakers not separated: voices are told apart only from the Mac's microphone (the iPhone keeps no audio).");
     return c.speakers_error ? el("div", { class: "muted" }, "Speakers not separated: " + c.speakers_error) : null;
   }
   const how = sp => sp.named_by === "jack" ? "named by you" : sp.named_by === "dictation" ? "learned from your dictation"
