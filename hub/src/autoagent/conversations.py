@@ -80,14 +80,27 @@ Return the fields of the schema. {OWNER_NAME}'s instructions for how to write th
 they win over anything else here about the notes.
 
 ACTIONS: the conversation is over, so you can see where each thread of it ended up. List in `actions`
-what an AI assistant should do for {OWNER_NAME} because of it: things he committed to or was asked to
-do, reminders, dates to hold, things to buy, gift ideas for someone, things someone else promised him
-(owner = that person; kind waiting_on), research he or others wanted, drafts worth writing. Take the
-final word: when something was walked back, changed or settled later in the conversation, log where
-it ended up, or nothing. Skip what was done on the spot, small talk, ideas nobody wants pursued, plans
-other people own with nothing for {OWNER_NAME}, TV or video audio, and anything in ALREADY LOGGED.
-Use ACTION KINDS and AREAS from the input. `at` is the time of the line it was said on. No actions for
-media, dictation or noise. Most conversations have none or a few; a dozen good ones beat a hundred.
+everything {OWNER_NAME} would want on his list because of it. He would rather cross off a few extras than
+lose something he said, so read the whole transcript for these:
+- things he said he'd do, or that someone asked him to do ("I'll send it", "can you grab...")
+- things someone else said they'd send or do for him (owner = that person, kind waiting_on), e.g. "I'll send
+  you the password"
+- things that ran out or need buying ("we're out of frozen ginger") -> shopping_list
+- subscriptions or bills to cancel or check ("I should stop my PS Plus", "I think I'm paying for their
+  Google Workspace")
+- something a person loves or misses that would make a present ("they don't make those spices anymore,
+  they were so good") -> gift_idea, naming who it's for
+- dates to hold ("Jan 4 would be a good day for an all-hands") -> calendar_hold
+- "we should" / "I want to" plans for his own projects that need a next step from him: a doc or guide to
+  write, a post to draft, a dashboard or process to set up -> todo or draft_message
+- things he or others wondered about and wanted dug into -> research
+- favours he offered or was asked for at home ("help me bring the pillows down this week")
+Take the final word: when something was walked back or settled later, log where it ended up, or nothing.
+Skip only: what was done on the spot, plans that belong to other people with nothing for {OWNER_NAME},
+pure opinion or banter, TV or video audio, and anything in ALREADY LOGGED. Write each action_summary so it
+makes sense on its own. confidence: 0.6 or more for anything he would plausibly want on his list (only
+those become actions); lower only when you doubt he'd want it. Use ACTION KINDS and AREAS from the input.
+`at` is the time of the line it was said on. No actions for media, dictation or noise.
 
 """
 
