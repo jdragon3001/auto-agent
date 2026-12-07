@@ -1,4 +1,5 @@
 import AppKit
+import CoreImage.CIFilterBuiltins
 import SwiftUI
 import WebKit
 
@@ -12,6 +13,11 @@ struct AutoAgentApp: App {
             DashboardView(services: services)
         }
         .defaultSize(width: 1150, height: 820)
+
+        Window("Pair iPhone", id: "pair") {
+            PairView(services: services)
+        }
+        .windowResizability(.contentSize)
 
         MenuBarExtra {
             MenuContent(services: services)
@@ -51,6 +57,10 @@ struct MenuContent: View {
             NSApp.activate()
         }
         .keyboardShortcut("d")
+        Button("Pair iPhone…") {
+            openWindow(id: "pair")
+            NSApp.activate()
+        }
         Button(services.paused ? "Resume Listening" : "Pause Listening") {
             services.setPaused(!services.paused)
         }
@@ -77,6 +87,7 @@ func openFullDiskAccess() {
 struct DashboardView: View {
     let services: Services
     @State private var reloadToken = 0
+    @Environment(\.openWindow) private var openWindow
 
     var body: some View {
         VStack(spacing: 0) {
@@ -84,7 +95,8 @@ struct DashboardView: View {
                 Label(services.paused ? "Paused" : (services.listening ? "Listening" : "Starting…"),
                       systemImage: services.paused ? "pause.circle" : "waveform")
                     .foregroundStyle(services.paused ? .orange : .green)
-                Text("iPhone: \(services.iphone)").foregroundStyle(.secondary)
+                Button("iPhone: \(services.iphone)") { openWindow(id: "pair") }
+                    .buttonStyle(.link).help("Pair iPhone…")
                 if let n = services.openTasks { Text("\(n) open actions").foregroundStyle(.secondary) }
                 if !services.imessageOK {
                     Button("iMessage needs Full Disk Access") { openFullDiskAccess() }
@@ -108,6 +120,51 @@ struct DashboardView: View {
                                        description: Text(why)).frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
+    }
+}
+
+/// A QR code of the pairing link: the iPhone camera opens it straight in AutoAgent's pairing sheet.
+struct PairView: View {
+    let services: Services
+    @State private var copied = false
+
+    var body: some View {
+        VStack(spacing: 14) {
+            if let link = services.pairingLink, let qr = qrImage(link) {
+                Text("Pair your iPhone").font(.title2.bold())
+                Image(nsImage: qr).interpolation(.none).resizable().frame(width: 260, height: 260)
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("1. Turn Tailscale on, on the iPhone.")
+                    Text("2. Point the iPhone camera at this code and tap “Open in AutoAgent”.")
+                    Text("3. Confirm in AutoAgent, then tap Start listening.")
+                }
+                .frame(maxWidth: 300, alignment: .leading)
+                Button(copied ? "Copied" : "Copy link instead") {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(link, forType: .string)
+                    copied = true
+                }
+                Text("iPhone: \(services.iphone)").foregroundStyle(.secondary)
+                Text("The code contains this hub's access key. Only show it to your own phone.")
+                    .font(.footnote).foregroundStyle(.secondary)
+            } else {
+                Text("The phone needs the hub's tailnet address").font(.title3.bold())
+                Text("Run this once in Terminal, then quit and reopen AutoAgent:")
+                Text("tailscale serve --bg --https=8765 http://127.0.0.1:8765")
+                    .font(.system(.body, design: .monospaced)).textSelection(.enabled)
+            }
+        }
+        .padding(28)
+        .frame(width: 380)
+    }
+
+    private func qrImage(_ text: String) -> NSImage? {
+        let f = CIFilter.qrCodeGenerator()
+        f.message = Data(text.utf8)
+        f.correctionLevel = "M"
+        guard let out = f.outputImage?.transformed(by: CGAffineTransform(scaleX: 10, y: 10)),
+              let cg = CIContext().createCGImage(out, from: out.extent) else { return nil }
+        return NSImage(cgImage: cg, size: NSSize(width: out.extent.width, height: out.extent.height))
     }
 }
 

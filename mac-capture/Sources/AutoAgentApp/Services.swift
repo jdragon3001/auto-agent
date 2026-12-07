@@ -33,6 +33,13 @@ final class Services {
         ((try? String(contentsOf: home.appendingPathComponent(".autoagent/token"), encoding: .utf8)) ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
+    /// The autoagent://pair link the hub wrote (needs the tailnet HTTPS address), or nil.
+    var pairingLink: String? {
+        let text = (try? String(contentsOf: home.appendingPathComponent(".autoagent/links.txt"), encoding: .utf8)) ?? ""
+        return text.split(separator: "\n").first { $0.hasPrefix("phone pairing link:") }
+            .map { $0.dropFirst("phone pairing link:".count).trimmingCharacters(in: .whitespaces) }
+    }
+
     var dashboardURL: URL {
         let t = token.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? ""
         return URL(string: "\(base)/#token=\(t)")!
