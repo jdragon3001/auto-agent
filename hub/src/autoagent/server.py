@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import re
 import logging
 import secrets
 import subprocess
@@ -13,7 +15,7 @@ from pathlib import Path
 from typing import Literal
 
 import uvicorn
-from fastapi import Depends, FastAPI, Header, HTTPException, Query
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
@@ -21,6 +23,7 @@ from autoagent.models import Event
 from autoagent import catalog, room, settings
 from autoagent.conversations import DEFAULT_NOTES_PROMPT, ConversationLoop, Conversations
 from autoagent.sources.imessage import IMessageSource
+from autoagent.speakers import AUDIO_ROOT
 from autoagent.store import Store
 from autoagent.worker import Classifier, LiveWorker
 
@@ -136,7 +139,11 @@ def phone_call(devices: dict, now: float | None = None) -> dict | None:
     return None
 
 
-def create_app(store: Store, token: str) -> FastAPI:
+AUDIO_NAME = re.compile(r"^\d{13}\.caf$")   # <unix ms of the first sample>.caf
+MAX_AUDIO_BYTES = 4 * 1024 * 1024        # a minute of the phone's compressed audio is ~0.2 MB
+
+
+def create_app(store: Store, token: str, audio_root: Path = AUDIO_ROOT) -> FastAPI:
     app = FastAPI(title="autoagent hub", docs_url=None, redoc_url=None, openapi_url=None)
 
     def auth(authorization: str | None = Header(default=None)) -> None:
@@ -165,6 +172,24 @@ def create_app(store: Store, token: str) -> FastAPI:
                                     ts=ts + k * 0.001, meta=meta))
         new = store.add_events([e for e in events if e.text])
         return {"accepted": len(events), "new": new}
+
+    @app.post("/api/audio/phone/{name}", dependencies=[Depends(auth)])
+    async def phone_audio(name: str, request: Request):
+        """A minute of the iPhone's microphone audio, kept so its conversations can be told apart by voice.
+        Deleted with the Mac's own audio once no open conversation needs it (see speakers.py)."""
+        if not AUDIO_NAME.match(name):
+            raise HTTPException(400, "name must be <unix ms>.caf")
+        body = await request.body()
+        if not body or len(body) > MAX_AUDIO_BYTES:
+            raise HTTPException(413, "empty or too large")
+        folder = audio_root / "phone"
+        folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+        tmp = folder / f".{name}.part"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(body)
+        tmp.replace(folder / name)
+        return {"ok": True}
 
     @app.post("/api/device_status", dependencies=[Depends(auth)])
     def device_status(body: DeviceStatusIn):

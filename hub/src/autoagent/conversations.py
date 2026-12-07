@@ -120,13 +120,12 @@ What to write
 """
 
 
-def source_line(stream: str, thread_name: str | None) -> str:
+def source_line(stream: str, thread_name: str | None, separated: bool = False) -> str:
+    unseparated = "" if separated else f" Speakers are not separated: every line says 'mic' and may be {OWNER_NAME} or anyone nearby."
     if stream == "phone_room":
-        return (f"{OWNER_NAME}'s iPhone microphone, in a different room from his Mac. Speakers are not separated: "
-                f"every line says 'mic' and may be {OWNER_NAME} or anyone nearby.")
+        return f"{OWNER_NAME}'s iPhone microphone, in a different room from his Mac." + unseparated
     if stream == "room":
-        return ("Room microphones (iPhone and Mac merged). Speakers are not separated: every line says 'mic' "
-                f"and may be {OWNER_NAME} or anyone nearby.")
+        return "Room microphones (iPhone and Mac merged)." + unseparated
     name = thread_name or "call"
     if "Phone call on iPhone" in name:
         return (f"Phone call on {OWNER_NAME}'s iPhone, overheard by the Mac microphone: mostly {OWNER_NAME}'s side, "
@@ -147,7 +146,7 @@ def build_notes_input(stream: str, thread_name: str | None, rows: list, previous
     voices = voices or {}
     start, end = rows[0]["ts"], rows[-1]["ts"]
     lines = ([catalog_block, ""] if catalog_block else []) + [
-             f"SOURCE: {source_line(stream, thread_name)}" + (f" {VOICES_NOTE}" if voices else ""),
+             f"SOURCE: {source_line(stream, thread_name, bool(voices))}" + (f" {VOICES_NOTE}" if voices else ""),
              f"WHEN: {datetime.fromtimestamp(start).strftime('%A %Y-%m-%d %H:%M')} to "
              f"{datetime.fromtimestamp(end).strftime('%H:%M')} ({max(1, round((end - start) / 60))} min)"]
     if previous:

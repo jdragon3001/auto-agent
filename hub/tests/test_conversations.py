@@ -60,7 +60,7 @@ class NoSplit:
         return ClassifyResult(SegmentResult(title="talk"), {}, 1, "scripted")
 
 
-def no_audio(start, end):
+def no_audio(start, end, audio_dir=None):
     raise RuntimeError("no kept audio")
 
 

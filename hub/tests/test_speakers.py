@@ -31,8 +31,9 @@ class Diarizer:
     def __init__(self, a, b):
         self.a, self.b, self.calls = a, b, []
 
-    def __call__(self, start, end):
+    def __call__(self, start, end, audio_dir=None):
         self.calls.append((start, end))
+        self.dirs = getattr(self, 'dirs', []) + [audio_dir]
         segs = [{"speaker": "S1" if k % 2 == 0 else "S2", "start": T0 + 20 * k - 0.2, "end": T0 + 20 * k + 6}
                 for k in range(200) if start <= T0 + 20 * k <= end]
         return {"segments": segs, "speakers": {"S1": {"seconds": 60, "embedding": self.a},
@@ -95,7 +96,7 @@ def test_naming_a_voice_once_recognizes_it_next_time(tmp_path):
 
 
 def test_without_kept_audio_the_notes_are_still_written(tmp_path):
-    def broken(start, end):
+    def broken(start, end, audio_dir):
         raise RuntimeError("no kept audio between those times")
     s, c, w = setup(tmp_path, broken)
     conversation(s)
@@ -126,8 +127,8 @@ def test_a_conversation_picked_back_up_keeps_its_speaker_names(tmp_path):
 
 def test_kept_audio_is_deleted_once_no_open_conversation_needs_it(tmp_path):
     s, c, w = setup(tmp_path, Diarizer(JACK, SAM))
-    audio = tmp_path / "audio"
-    audio.mkdir()
+    audio = tmp_path / "audio" / "mac"
+    audio.mkdir(parents=True)
     now = T0 + 5 * 3600
     for start in (T0, now - 3600, now - 60):                 # done long ago / during an open conversation / just now
         (audio / f"{int(start * 1000)}.caf").write_bytes(b"x")
@@ -152,3 +153,27 @@ def test_dashboard_names_a_speaker(tmp_path):
     assert "Jack" in {sp["label"] for sp in d["speakers"]}
     assert any(t["speaker"] == "Jack" for t in d["transcript"])
     assert app.get("/api/voices", headers=h).json()[0]["name"] == "Jack"
+
+
+def test_a_conversation_the_phone_heard_alone_is_told_apart_from_the_phones_uploaded_audio(tmp_path):
+    d = Diarizer(JACK, SAM)
+    s, c, w = setup(tmp_path, d)
+    away = room.away_thread(T0)
+    for k in range(30):
+        s.add_events([Event(source="phone_mic", external_id=f"p{k}", thread_id=away, speaker="mic",
+                            thread_name=room.AWAY_THREAD_NAME, text=LINE, ts=T0 + 20 * k, meta={"end": str(T0 + 20 * k + 5)})])
+    s.execute("update events set received_at=ts+2")
+    c.tick(now=T0 + 30 * 20 + 11 * MIN)
+    assert d.dirs == [tmp_path / "audio" / "phone"]
+    assert "] Speaker 1: okay so" in w.calls[-1] and "told apart by voice" in w.calls[-1]
+
+
+def test_the_phone_uploads_its_audio_to_the_hub(tmp_path):
+    s = Store(tmp_path / "a.db")
+    app, h = TestClient(create_app(s, "tok", tmp_path / "audio")), {"Authorization": "Bearer tok"}
+    assert app.post("/api/audio/phone/1796600000123.caf", content=b"caf-bytes", headers=h).status_code == 200
+    f = tmp_path / "audio" / "phone" / "1796600000123.caf"
+    assert f.read_bytes() == b"caf-bytes" and oct(f.stat().st_mode & 0o777) == "0o600"
+    assert app.post("/api/audio/phone/..%2Fescape.caf", content=b"x", headers=h).status_code in (400, 404)
+    assert app.post("/api/audio/phone/1796600000123.caf", content=b"x").status_code == 401
+    assert app.post("/api/audio/phone/1796600000124.caf", content=b"", headers=h).status_code == 413

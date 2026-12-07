@@ -1,7 +1,8 @@
 """Speakers: who said each line of a room conversation, worked out on this Mac once it is over.
 
-The Mac keeps its microphone audio for a short while (one-minute files in ~/.autoagent/audio/mac).
-When a conversation ends, `aa-diarize` splits that stretch of audio into voices ("clusters"), each
+Each microphone's audio is kept for a short while as one-minute files: the Mac writes its own to
+~/.autoagent/audio/mac, and the iPhone uploads its own to ~/.autoagent/audio/phone (so a conversation the
+phone heard in another room can be told apart too). When a conversation ends, `aa-diarize` splits that stretch of audio into voices ("clusters"), each
 with a voiceprint (a unit-length embedding). Every transcript line takes the voice it overlaps
 most. A voice is named when its voiceprint matches a known person's closely enough and clearly
 better than anyone else's; otherwise it stays "Speaker N". Jack names people from the dashboard,
@@ -29,7 +30,8 @@ from autoagent.store import Store
 
 log = logging.getLogger("autoagent.speakers")
 
-AUDIO_DIR = Path.home() / ".autoagent" / "audio" / "mac"
+AUDIO_ROOT = Path.home() / ".autoagent" / "audio"
+AUDIO_DIRS = {"mac_mic": "mac", "phone_mic": "phone"}   # whose microphone -> where its audio is kept
 DIARIZE_BIN = os.environ.get("AUTOAGENT_DIARIZE", str(Path.home() / "Applications/AutoAgent.app/Contents/MacOS/aa-diarize"))
 NEAREST_S = 0.5            # a line with no overlapping voice takes one this close
 MIN_NAMED_S = 8.0          # a voice needs this much speech before it is named automatically
@@ -76,6 +78,13 @@ def best_match(embedding: list[float], prints: list[tuple[int, list[float]]], th
     return (vid if score >= threshold and score - second >= MARGIN else None), score
 
 
+def mic_of(r) -> str | None:
+    """Which kept microphone a line came from (an iPhone call the Mac overheard is the Mac's)."""
+    if r["source"] in AUDIO_DIRS:
+        return r["source"]
+    return "mac_mic" if "-iphone-" in r["thread_id"] else None
+
+
 def line_end(r) -> float:
     try:
         end = float(json.loads(r["meta"] or "{}").get("end", 0))
@@ -86,8 +95,8 @@ def line_end(r) -> float:
 
 # --- the work ----------------------------------------------------------------------------------
 
-def run_diarizer(start: float, end: float) -> dict:
-    out = subprocess.run([DIARIZE_BIN, "--dir", str(AUDIO_DIR), "--from", f"{start:.3f}", "--to", f"{end:.3f}"],
+def run_diarizer(start: float, end: float, audio_dir: Path) -> dict:
+    out = subprocess.run([DIARIZE_BIN, "--dir", str(audio_dir), "--from", f"{start:.3f}", "--to", f"{end:.3f}"],
                          capture_output=True, text=True, timeout=900)
     if out.returncode != 0:
         raise RuntimeError(out.stderr.strip().splitlines()[-1] if out.stderr.strip() else f"exit {out.returncode}")
@@ -95,24 +104,32 @@ def run_diarizer(start: float, end: float) -> dict:
 
 
 class Speakers:
-    def __init__(self, store: Store, diarize=run_diarizer, audio_dir: Path = AUDIO_DIR):
-        self.store, self.diarize, self.audio_dir = store, diarize, audio_dir
+    def __init__(self, store: Store, diarize=run_diarizer, audio_root: Path = AUDIO_ROOT):
+        self.store, self.diarize, self.audio_root = store, diarize, audio_root
 
     def applies(self, rows: list) -> bool:
-        """Only the Mac microphone's own audio is kept, so only its lines can be told apart."""
-        return any(r["source"] == "mac_mic" or "-iphone-" in r["thread_id"] for r in rows)
+        """Only microphones whose audio is kept can be told apart."""
+        return any(mic_of(r) for r in rows)
+
+    @staticmethod
+    def microphone(rows: list) -> str:
+        """The microphone that heard most of the conversation; its audio is the one diarized. (In a room
+        where both heard it, the phone's copies of the Mac's words were already dropped as duplicates.)"""
+        counts = {m: sum(mic_of(r) == m for r in rows) for m in AUDIO_DIRS}
+        return max(counts, key=counts.get)
 
     def label(self, cid: int, rows: list, now: float | None = None) -> str | None:
         """Work out who said each line of conversation `cid`. Returns an error, or None."""
         s = self.store
-        mine = [r for r in rows if r["source"] == "mac_mic" or "-iphone-" in r["thread_id"]]
+        mic = self.microphone(rows)
+        mine = [r for r in rows if mic_of(r) == mic]
         todo = [r for r in mine if r["speaker_cluster"] is None]
         if not todo:
             return None
         start = min(r["ts"] for r in todo) - 1
         end = max(line_end(r) for r in todo) + 1
         try:
-            res = self.diarize(start, end)
+            res = self.diarize(start, end, self.audio_root / AUDIO_DIRS[mic])
         except Exception as e:  # no audio kept, models missing, tool not installed: notes go ahead without names
             s.execute("update conversations set speakers_error=? where id=?", (f"{type(e).__name__}: {e}"[:500], cid))
             log.info("no speaker separation for conversation %s: %s", cid, e)
@@ -232,12 +249,10 @@ class Speakers:
     def sweep(self, now: float, quiet_s: float) -> int:
         """Delete kept audio no open conversation needs: everything except the last few minutes
         and the stretches of conversations still open, queued or being written."""
-        if not self.audio_dir.is_dir():
-            return 0
         busy = self.store.query("""select start_ts, max(end_ts, last_received) e from conversations
                                    where state in ('open','queued','writing')""")
         removed = 0
-        for f in self.audio_dir.glob("*.caf"):
+        for f in self.audio_root.glob("*/*.caf"):
             try:
                 start = float(f.stem) / 1000
             except ValueError:
