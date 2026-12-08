@@ -5,6 +5,13 @@ phrase one device already delivered is marked as a duplicate at ingest, before t
 ever sees it, so overlapping audio costs one model call, not two. Phrases only one device heard
 (phone in the kitchen, Mac asleep) pass through untouched. When both heard it, the Mac's copy is
 preferred while neither has been classified yet (a desk mic beats a phone in a pocket).
+
+When the phone is in another room, both devices hear different conversations at once. That is
+noticed from the words themselves: while both are hearing speech, the phone's phrases stop
+showing up in the Mac's. The phone's words then go to their own `phone_room:<day>` thread, so
+each place gets its own conversation, context and notes. The phone rejoins the room stream as
+soon as the two hear the same words again. With only one device hearing speech there is no
+evidence either way, so the phone stays where its last words went.
 """
 
 from __future__ import annotations
@@ -14,6 +21,11 @@ import time
 
 ROOM_SOURCES = {"phone_mic": 1, "mac_mic": 2}  # higher = preferred transcript when both heard it
 ROOM_THREAD_NAME = "Room microphones (iPhone + Mac)"
+AWAY_THREAD_NAME = "iPhone microphone (away from the Mac)"
+PLACE_WINDOW_S = 180.0   # how far back the two devices' words are compared
+PLACE_MIN_LINES = 3      # each device needs this many substantive phrases before judging
+APART_BELOW = 0.2        # share of the phone's phrases the Mac also heard: below = different rooms
+TOGETHER_ABOVE = 0.5     # above = same room (in between: no change, so it doesn't flap)
 WINDOW_S = 30.0    # clocks and segment boundaries differ between devices
 THRESHOLD = 0.6    # share of a phrase's words the other device's nearby text must contain
 
@@ -22,6 +34,27 @@ _WORD = re.compile(r"[a-z0-9']+")
 
 def room_thread(ts: float) -> str:
     return "room:" + time.strftime("%Y-%m-%d", time.localtime(ts))
+
+
+def away_thread(ts: float) -> str:
+    return "phone_room:" + time.strftime("%Y-%m-%d", time.localtime(ts))
+
+
+def together(phone: list[tuple[float, str]], mac: list[tuple[float, str]]) -> bool | None:
+    """Are the phone and the Mac hearing the same room? Lines are (ts, text) from the last few
+    minutes. True / False, or None when there isn't enough speech on both to tell."""
+    phone = [p for p in phone if len(words(p[1])) >= 3]
+    mac = [m for m in mac if len(words(m[1])) >= 3]
+    if len(phone) < PLACE_MIN_LINES or len(mac) < PLACE_MIN_LINES:
+        return None
+    heard = sum(1 for ts, text in phone
+                if is_covered(text, [t for mts, t in mac if abs(mts - ts) <= WINDOW_S]))
+    share = heard / len(phone)
+    if share < APART_BELOW:
+        return False
+    if share > TOGETHER_ABOVE:
+        return True
+    return None
 
 
 def words(text: str) -> list[str]:

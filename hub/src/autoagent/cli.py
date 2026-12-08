@@ -49,6 +49,8 @@ def main(argv: list[str] | None = None) -> None:
     sub.add_parser("index", help="build/refresh the full-text history index (all iMessage history)")
     pr = sub.add_parser("projects", help="show or (re)seed the project registry")
     pr.add_argument("action", choices=["show", "seed"])
+    ar = sub.add_parser("areas", help="show the areas of your life, or refresh their briefs from your connected accounts")
+    ar.add_argument("action", choices=["show", "refresh"])
 
     sub.add_parser("stats")
     sub.add_parser("links", help="print the review UI and phone pairing links (contain the token)")
@@ -131,6 +133,14 @@ def main(argv: list[str] | None = None) -> None:
             P.save(P.seed(Index()))
         for p in P.load():
             print(f"- {p.name}: {p.description}")
+    elif a.cmd == "areas":
+        from autoagent import catalog
+
+        catalog.seed(store)
+        if a.action == "refresh":
+            catalog.refresh_areas(store)
+        for e in catalog.entries(store, catalog.AREA):
+            print(f"- [{e['status']}] {e['name']}: {e['description']}")
     elif a.cmd == "stats":
         print(json.dumps(store.stats(), indent=2))
 

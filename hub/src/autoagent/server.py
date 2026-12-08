@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import re
 import logging
 import secrets
 import subprocess
@@ -13,13 +15,15 @@ from pathlib import Path
 from typing import Literal
 
 import uvicorn
-from fastapi import Depends, FastAPI, Header, HTTPException, Query
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 from autoagent.models import Event
-from autoagent import room
+from autoagent import catalog, room, settings
+from autoagent.conversations import DEFAULT_NOTES_PROMPT, ConversationLoop, Conversations
 from autoagent.sources.imessage import IMessageSource
+from autoagent.speakers import AUDIO_ROOT, Speakers
 from autoagent.store import Store
 from autoagent.worker import Classifier, LiveWorker
 
@@ -28,7 +32,9 @@ log = logging.getLogger("autoagent.server")
 HEALTH: dict[str, dict] = {}
 TOKEN_FILE = Path.home() / ".autoagent" / "token"
 LINKS_FILE = Path.home() / ".autoagent" / "links.txt"
-STATIC = Path(__file__).parent / "static"
+# The dashboard is the app's web build (app/ in this repo, `npm run build:web`), served as a
+# single-page app: any path that isn't a file in it gets its index.html.
+WEB = Path(os.environ.get("AUTOAGENT_WEB", Path(__file__).resolve().parents[3] / "app" / "dist"))
 REMOTE_SOURCES = {"phone_mic", "mac_mic", "mac_typed", "call_transcript", "manual", "slack", "gmail"}
 MAX_TEXT = 200_000   # whole call transcripts are accepted, then split into chunks
 CHUNK_CHARS = 1200
@@ -86,6 +92,39 @@ class TaskUpdate(BaseModel):
     outcome: str | None = Field(default=None, max_length=2000)
 
 
+class CatalogIn(BaseModel):
+    type: Literal["action", "area"]
+    name: str = Field(min_length=1, max_length=80)
+    status: Literal["approved", "proposed", "rejected"]
+    description: str | None = Field(default=None, max_length=400)
+
+
+class RatingIn(BaseModel):
+    rating: Literal["want", "dont_want"] | None
+    note: str = Field(default="", max_length=2000)
+
+
+class TopicStateIn(BaseModel):
+    state: Literal["closed", "active"]
+
+
+class GradeIn(BaseModel):
+    subject: Literal["notes"]
+    subject_id: int
+    verdict: Literal["good", "bad"] | None
+    note: str = Field(default="", max_length=4000)
+
+
+class SpeakerIn(BaseModel):
+    name: str | None = Field(default=None, max_length=80)
+    me: bool = False
+
+
+class PromptIn(BaseModel):
+    body: str = Field(min_length=20, max_length=50_000)
+    note: str = Field(default="", max_length=500)
+
+
 class LabelIn(BaseModel):
     verdict: Literal["correct", "wrong", "partly", "missed"]
     note: str | None = Field(default=None, max_length=2000)
@@ -102,7 +141,11 @@ def phone_call(devices: dict, now: float | None = None) -> dict | None:
     return None
 
 
-def create_app(store: Store, token: str) -> FastAPI:
+AUDIO_NAME = re.compile(r"^\d{13}\.caf$")   # <unix ms of the first sample>.caf
+MAX_AUDIO_BYTES = 4 * 1024 * 1024        # a minute of the phone's compressed audio is ~0.2 MB
+
+
+def create_app(store: Store, token: str, audio_root: Path = AUDIO_ROOT) -> FastAPI:
     app = FastAPI(title="autoagent hub", docs_url=None, redoc_url=None, openapi_url=None)
 
     def auth(authorization: str | None = Header(default=None)) -> None:
@@ -132,6 +175,24 @@ def create_app(store: Store, token: str) -> FastAPI:
         new = store.add_events([e for e in events if e.text])
         return {"accepted": len(events), "new": new}
 
+    @app.post("/api/audio/phone/{name}", dependencies=[Depends(auth)])
+    async def phone_audio(name: str, request: Request):
+        """A minute of the iPhone's microphone audio, kept so its conversations can be told apart by voice.
+        Deleted with the Mac's own audio once no open conversation needs it (see speakers.py)."""
+        if not AUDIO_NAME.match(name):
+            raise HTTPException(400, "name must be <unix ms>.caf")
+        body = await request.body()
+        if not body or len(body) > MAX_AUDIO_BYTES:
+            raise HTTPException(413, "empty or too large")
+        folder = audio_root / "phone"
+        folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+        tmp = folder / f".{name}.part"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(body)
+        tmp.replace(folder / name)
+        return {"ok": True}
+
     @app.post("/api/device_status", dependencies=[Depends(auth)])
     def device_status(body: DeviceStatusIn):
         allowed = {k: body.status[k] for k in list(body.status)[:30] if isinstance(k, str) and len(k) <= 40}
@@ -145,8 +206,8 @@ def create_app(store: Store, token: str) -> FastAPI:
         return {"phone_call": phone_call(store.devices())}
 
     @app.get("/api/detections", dependencies=[Depends(auth)])
-    def detections(limit: int = Query(200, le=2000), min_conf: float = 0.0):
-        return store.list_detections(limit, min_conf)
+    def detections(limit: int = Query(200, le=2000), min_conf: float = 0.0, untasked: bool = False):
+        return store.list_detections(limit, min_conf, untasked)
 
     @app.post("/api/detections/{det_id}/label", dependencies=[Depends(auth)])
     def label(det_id: int, body: LabelIn):
@@ -168,6 +229,134 @@ def create_app(store: Store, token: str) -> FastAPI:
             store.execute("update tasks set status=?, resolved_at=?, outcome=coalesce(?, outcome), resolved_by='user' where id=?",
                           (body.status, time.time(), body.outcome, task_id))
         return {"ok": True}
+
+    @app.post("/api/tasks/{task_id}/rate", dependencies=[Depends(auth)])
+    def rate_task(task_id: int, body: RatingIn):
+        """Would Jack want the AI to take this action? Used to decide which actions to build."""
+        if not store.query("select 1 from tasks where id=?", (task_id,)):
+            raise HTTPException(404)
+        store.execute("update tasks set rating=?, rating_note=? where id=?", (body.rating, body.note, task_id))
+        return {"ok": True}
+
+    @app.get("/api/topics", dependencies=[Depends(auth)])
+    def topics(state: Literal["open", "active", "waiting", "closed"] | None = None, limit: int = Query(200, le=1000)):
+        return store.list_topics(state, limit)
+
+    @app.post("/api/topics/{topic_id}", dependencies=[Depends(auth)])
+    def update_topic(topic_id: int, body: TopicStateIn):
+        if not store.set_topic_state(topic_id, body.state):
+            raise HTTPException(404)
+        return {"ok": True}
+
+    @app.post("/api/topics/{topic_id}/nudge_rating", dependencies=[Depends(auth)])
+    def rate_nudge(topic_id: int, body: RatingIn):
+        if not store.query("select 1 from topics where id=?", (topic_id,)):
+            raise HTTPException(404)
+        store.execute("update topics set nudge_rating=? where id=?", (body.rating, topic_id))
+        return {"ok": True}
+
+    conv = Conversations(store, speakers=Speakers(store, audio_root=audio_root))
+
+    @app.get("/api/conversations", dependencies=[Depends(auth)])
+    def conversations(limit: int = Query(60, le=500)):
+        return conv.list(limit)
+
+    @app.get("/api/conversations/{cid}", dependencies=[Depends(auth)])
+    def conversation(cid: int):
+        d = conv.detail(cid)
+        if d is None:
+            raise HTTPException(404)
+        return d
+
+    @app.post("/api/conversations/{cid}/rewrite", dependencies=[Depends(auth)])
+    def rewrite(cid: int):
+        if not conv.rewrite(cid):
+            raise HTTPException(409, "notes are being written or the conversation isn't over yet")
+        return {"ok": True}
+
+    @app.post("/api/conversations/{cid}/speakers/{cluster}", dependencies=[Depends(auth)])
+    def name_speaker(cid: int, cluster: str, body: SpeakerIn):
+        if not conv.speakers.set_name(cid, cluster, body.name, body.me):
+            raise HTTPException(404)
+        conv.speakers.name_voices(cid)  # other voices here may now be told apart from this one
+        return {"ok": True}
+
+    @app.get("/api/conversations/{cid}/speakers/{cluster}/clip", dependencies=[Depends(auth)])
+    def speaker_clip(cid: int, cluster: str):
+        known = store.query("select 1 from conversation_speakers where conversation_id=? and cluster=?", (cid, cluster))
+        path = conv.speakers.clip(cid, cluster)
+        if not known or not path.is_file():
+            raise HTTPException(404)
+        return FileResponse(path, media_type="audio/mp4")
+
+    @app.get("/api/voices", dependencies=[Depends(auth)])
+    def voices():
+        return [dict(r) for r in store.query("""select v.id, v.name, v.is_me, count(p.id) prints, coalesce(sum(p.seconds),0) seconds
+                                                 from voices v left join voiceprints p on p.voice_id=v.id group by v.id order by v.is_me desc, v.name""")]
+
+    @app.delete("/api/voices/{vid}", dependencies=[Depends(auth)])
+    def forget_voice(vid: int):
+        store.execute("update conversation_speakers set voice_id=null, named_by=null where voice_id=?", (vid,))
+        store.execute("delete from voiceprints where voice_id=?", (vid,))
+        store.execute("delete from voices where id=?", (vid,))
+        return {"ok": True}
+
+    @app.post("/api/grades", dependencies=[Depends(auth)])
+    def grade(body: GradeIn):
+        if not store.query("select 1 from conversation_notes where id=?", (body.subject_id,)):
+            raise HTTPException(404)
+        store.set_grade(body.subject, body.subject_id, body.verdict, body.note)
+        return {"ok": True}
+
+    @app.get("/api/prompts/notes", dependencies=[Depends(auth)])
+    def notes_prompt():
+        cur = store.prompt("notes")
+        return {"body": cur["body"] if cur else DEFAULT_NOTES_PROMPT, "id": cur["id"] if cur else None,
+                "default": DEFAULT_NOTES_PROMPT, "versions": store.prompt_versions("notes")}
+
+    @app.post("/api/prompts/notes", dependencies=[Depends(auth)])
+    def save_notes_prompt(body: PromptIn):
+        return {"id": store.save_prompt("notes", body.body, body.note)}
+
+    @app.get("/api/settings", dependencies=[Depends(auth)])
+    def get_settings():
+        return settings.all_settings(store)
+
+    @app.post("/api/settings", dependencies=[Depends(auth)])
+    def set_settings(body: dict[str, str | int]):
+        try:
+            for k, v in body.items():
+                settings.update(store, k, str(v))
+        except KeyError as e:
+            raise HTTPException(400, f"unknown setting {e}")
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        return settings.all_settings(store)
+
+    @app.get("/api/catalog", dependencies=[Depends(auth)])
+    def catalog_list():
+        """Kinds of action and areas, with how often each was used and how Jack rated those actions."""
+        catalog.seed(store)
+        use = {(r["type"], r["name"]): dict(r) for r in store.query(
+            """select 'action' type, action name, count(*) n, sum(rating='want') want, sum(rating='dont_want') dont_want
+               from tasks group by action union all
+               select 'area', area, count(*), sum(rating='want'), sum(rating='dont_want') from tasks
+               where area is not null group by area""")}
+        return [{**e, **{k: use.get((e["type"], e["name"]), {}).get(k) or 0 for k in ("n", "want", "dont_want")}}
+                for e in catalog.entries(store)]
+
+    @app.post("/api/catalog", dependencies=[Depends(auth)])
+    def catalog_decide(body: CatalogIn):
+        catalog.decide(store, body.type, body.name.strip(), body.status, body.description)
+        return {"ok": True}
+
+    @app.get("/api/actions/summary", dependencies=[Depends(auth)])
+    def actions_summary():
+        """Every kind of action the AI has imagined, how often, and how Jack rated them."""
+        rows = store.query("""select coalesce(action,'?') action, count(*) n, sum(rating='want') want,
+                                     sum(rating='dont_want') dont_want from tasks where status != 'dismissed' or rating is not null
+                              group by 1 order by n desc""")
+        return [dict(r) for r in rows]
 
     @app.get("/api/briefs/{det_id}", dependencies=[Depends(auth)])
     def brief(det_id: int):
@@ -206,9 +395,21 @@ def create_app(store: Store, token: str) -> FastAPI:
                                             f"(last state: {d.get('state')})", "hint": "open autoagent on the phone to resume"}
         return {**store.stats(), "health": health, "devices": devices}
 
-    @app.get("/")
-    def index():
-        return FileResponse(STATIC / "index.html", headers={"Cache-Control": "no-store"})
+    @app.api_route("/api/{rest:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE"], include_in_schema=False)
+    def no_such_api(rest: str):
+        raise HTTPException(404)
+
+    @app.get("/{path:path}", include_in_schema=False)
+    def web(path: str):
+        root = WEB.resolve()
+        f = (root / path).resolve()
+        if path and f.is_file() and f.is_relative_to(root):
+            # built files have content hashes in their names, so they never change
+            cache = "public, max-age=31536000, immutable" if path.startswith("_expo/") else "no-cache"
+            return FileResponse(f, headers={"Cache-Control": cache})
+        if not (root / "index.html").is_file():
+            return JSONResponse({"error": "dashboard not built: run `npm run build:web` in app/"}, status_code=503)
+        return FileResponse(root / "index.html", headers={"Cache-Control": "no-store"})
 
     @app.exception_handler(Exception)
     def err(_, exc):  # never leak stack traces to clients
@@ -330,6 +531,7 @@ def serve(store: Store, host: str, port: int, imessage: bool = True, backfill_mi
     if imessage:
         threads.append(IMessageWatcher(store, backfill_minutes=backfill_minutes))
     threads.append(WorkerLoop(LiveWorker(store, Classifier(store))))
+    threads.append(ConversationLoop(Conversations(store), HEALTH))
     if context:
         from autoagent.context import FALLBACK_MODEL, ContextRunner, ContextWorker
         from autoagent.index import Index

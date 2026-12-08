@@ -46,8 +46,8 @@ class FakeBackend:
         self.prompts.append(prompt)
         if self.error:
             return ClassifyResult(None, {}, 1, self.name, self.error)
-        dets = [Detection(event_ref=r, intent_type="commitment", owner="me", quote="q", interpreted_intent=f"intent {r}",
-                          ai_can_help="fully", action="add_todo", tools_needed=["reminders"], agent_prompt="p",
+        dets = [Detection(event_ref=r, intent_type="research_question", owner="me", quote="q", interpreted_intent=f"intent {r}",
+                          ai_can_help="fully", action="add_todo", action_summary="Add a to-do", tools_needed=["reminders"], agent_prompt="p",
                           urgency="today", confidence=0.8) for r in self.refs]
         return ClassifyResult(WindowResult(detections=dets), {"input_tokens": 10, "output_tokens": 5}, 1, self.name)
 
@@ -263,3 +263,21 @@ def test_stale_listening_device_flagged(client):
     s.execute("update devices set updated_at=updated_at-900")
     health = c.get("/api/stats", headers=h).json()["health"]
     assert health["device:iphone"]["ok"] is False and "silent for 15 min" in health["device:iphone"]["error"]
+
+
+def test_the_dashboard_is_the_app_web_build_served_as_a_single_page_app(tmp_path, monkeypatch):
+    from autoagent import server
+    web = tmp_path / "web"
+    (web / "_expo" / "static").mkdir(parents=True)
+    (web / "index.html").write_text("<html>app</html>")
+    (web / "_expo" / "static" / "a.js").write_text("js")
+    (tmp_path / "secret.txt").write_text("no")
+    monkeypatch.setattr(server, "WEB", web)
+    app = TestClient(server.create_app(Store(tmp_path / "a.db"), "tok"))
+    assert app.get("/").text == "<html>app</html>"
+    assert app.get("/conversations/12").text == "<html>app</html>"            # deep links load the app
+    r = app.get("/_expo/static/a.js")
+    assert r.text == "js" and "immutable" in r.headers["cache-control"]
+    assert app.get("/..%2Fsecret.txt").text == "<html>app</html>"             # never a file outside the build
+    assert app.get("/api/nope").status_code == 404
+    assert app.get("/api/stats").status_code == 401

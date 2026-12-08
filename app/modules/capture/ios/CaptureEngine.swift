@@ -31,6 +31,8 @@ final class CaptureEngine: @unchecked Sendable {
     private let callDelegate = CallDelegate()
     private var callStarted: Double?
     let uploader = EventUploader()
+    /// The microphone's audio, sent to the hub so conversations heard here can be told apart by voice.
+    let keptAudio = KeptAudio()
 
     var onSegment: (@Sendable (String, Double) -> Void)?
     var onStatus: (@Sendable ([String: Any]) -> Void)?
@@ -43,7 +45,12 @@ final class CaptureEngine: @unchecked Sendable {
         nc.addObserver(self, selector: #selector(handleForeground), name: UIApplication.willEnterForegroundNotification, object: nil)
         nc.addObserver(self, selector: #selector(handleBackground), name: UIApplication.didEnterBackgroundNotification, object: nil)
         uploader.onStatus = { [weak self] _, _, _ in self?.emitStatus() }
-        uploader.onTick = { [weak self] in self?.heartbeat(force: false) }
+        uploader.onTick = { [weak self] in
+            guard let self else { return }
+            self.heartbeat(force: false)
+            let cfg = self.uploader.config()
+            self.keptAudio.upload(hubURL: cfg.hubURL, token: cfg.token)
+        }
         callDelegate.onChange = { [weak self] in self?.updateCallState() }
         callObserver.setDelegate(callDelegate, queue: nil)
         loadConfig()
@@ -141,7 +148,11 @@ final class CaptureEngine: @unchecked Sendable {
             let input = engine.inputNode
             let fmt = input.outputFormat(forBus: 0)
             guard fmt.sampleRate > 0, fmt.channelCount > 0 else { throw TranscriberError.noAudioFormat }
-            input.installTap(onBus: 0, bufferSize: 4096, format: fmt) { buf, _ in t.append(buf) }
+            let kept = keptAudio
+            input.installTap(onBus: 0, bufferSize: 4096, format: fmt) { buf, when in
+                t.append(buf)
+                kept.append(buf, capturedAt: captureDate(when))
+            }
             engine.prepare()
             try engine.start()
             lock.withLock {
@@ -165,6 +176,7 @@ final class CaptureEngine: @unchecked Sendable {
         }
         e?.inputNode.removeTap(onBus: 0)
         e?.stop()
+        keptAudio.close()
         await t?.stop()  // flushes the last phrase
     }
 
@@ -335,6 +347,8 @@ final class CaptureEngine: @unchecked Sendable {
                 "hasToken": !cfg.token.isEmpty,
                 "wantListening": wantListening,
                 "droppedAudio": transcriber?.droppedBuffers ?? 0,
+                "audioSent": keptAudio.sent,
+                "audioError": keptAudio.lastError as Any,
                 "on_call": callStarted != nil,
                 "call_started": callStarted ?? 0,
             ]

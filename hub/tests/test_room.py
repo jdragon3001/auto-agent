@@ -121,3 +121,55 @@ def test_phone_call_signal(tmp_path):
     assert c.get("/api/signals", headers=h).json() == {"phone_call": None}
     # a phone that went silent mid-call stops counting after a few hours
     assert phone_call({"p": {"on_call": True, "call_started": now - 4 * 3600, "updated_at": now}}) is None
+
+
+def test_words_said_to_an_ai_are_context_not_tasks(tmp_path):
+    s = Store(tmp_path / "a.db")
+    told = mic(1, "mac_mic", "Can you pull exactly what's on the remote", T0)
+    told.meta = {"to_agent": "true"}
+    s.add_events([told, mic(2, "mac_mic", "I'll call the landlord tomorrow about the lease", T0 + 60)])
+    assert [r["text"] for r in s.pending_events(TID, 20)] == ["I'll call the landlord tomorrow about the lease"]
+    assert [r["skip"] for r in s.context_events(TID, T0 + 30, T0 - 30, 10)] == ["to_agent"]  # still context
+    # the phone's copy of the dictation is withdrawn too, not classified
+    s.add_events([mic(3, "phone_mic", "can you pull exactly what's on the remote", T0 + 1)])
+    assert len(s.pending_events(TID, 20)) == 1
+
+
+def test_only_owned_confident_detections_become_tasks(tmp_path):
+    from test_tasks import det
+    s = Store(tmp_path / "a.db")
+    s.add_events([mic(1, "mac_mic", "a", T0), mic(2, "mac_mic", "b", T0 + 60), mic(3, "mac_mic", "c", T0 + 120)])
+    group, weak, mine = det(1), det(2), det(3)
+    group.owner, weak.confidence = "group", 0.4
+    for d in (group, weak, mine):
+        d.intent_type = "research_question"
+    c = Classifier(s, Scripted(WindowResult(detections=[group, weak, mine])))
+    c.classify_window(TID, s.pending_events(TID, 20), now=T0 + 200)
+    assert len(s.query("select * from detections")) == 3   # all still in the activity log
+    assert len(s.list_tasks()) == 1
+
+
+def test_live_speech_logs_only_research_the_rest_waits_for_the_end(tmp_path):
+    from test_tasks import det
+    s = Store(tmp_path / "a.db")
+    s.add_events([mic(1, "mac_mic", "i wonder how airlines price seats", T0), mic(2, "mac_mic", "ill send the deck", T0 + 60)])
+    wonder, promise = det(1), det(2)
+    wonder.intent_type, promise.intent_type = "research_question", "commitment"
+    b = Scripted(WindowResult(detections=[wonder, promise]))
+    Classifier(s, b).classify_window(TID, s.pending_events(TID, 20), now=T0 + 200)
+    assert [r["intent_type"] for r in s.query("select intent_type from detections")] == ["research_question"]
+    assert "ONLY RESEARCH HERE" in b.prompts[0] and "ACTION KINDS" in b.prompts[0]
+
+
+def test_dictation_is_labelled_with_the_ai_it_was_for(tmp_path):
+    from autoagent.classifier import build_user_prompt
+    s = Store(tmp_path / "a.db")
+    told = mic(1, "mac_mic", "make the tests pass", T0)
+    told.meta = {"to_agent": "true", "agent": "Claude Code in Ghostty, via Vowen"}
+    plain = mic(2, "mac_mic", "should we get pizza", T0 + 5)
+    plain.meta = {"to_agent": "true"}   # older recorder builds sent no target
+    s.add_events([told, plain, mic(3, "mac_mic", "I'll call mom tonight", T0 + 60)])
+    ctx = [dict(r) for r in s.context_events(TID, T0 + 30, T0 - 30, 10)]
+    p = build_user_prompt("Room", "mac_mic", ctx, [dict(r) for r in s.pending_events(TID, 5)], [])
+    assert "mic (to Claude Code in Ghostty, via Vowen): make the tests pass" in p
+    assert "mic (to an AI assistant): should we get pizza" in p

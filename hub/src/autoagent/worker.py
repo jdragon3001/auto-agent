@@ -8,12 +8,19 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
+from autoagent import catalog
 from autoagent.classifier import ClassifyResult, build_user_prompt, default_backend
 from autoagent.store import Store
 
 log = logging.getLogger("autoagent.worker")
 
-SPEECH_SOURCES = {"phone_mic", "mac_mic", "call_transcript", "room"}  # thread prefixes
+SPEECH_SOURCES = {"phone_mic", "mac_mic", "call_transcript", "room", "phone_room"}  # thread prefixes
+# Everything, spoken or typed, is read live only for research, which should start while people are still
+# talking; the live read also moves topics along and closes finished tasks. Every other action is pulled from
+# the whole conversation once it is over (conversations.py), when backtracking and context are known.
+LIVE_INTENTS = {"research_question", "fact_check"}
+LIVE_ONLY = ("ONLY RESEARCH HERE: this is read live. Log only research_question and fact_check; every other "
+             "action is pulled from the whole conversation after it ends.")
 
 
 @dataclass
@@ -33,7 +40,7 @@ TYPED_POLICY = WindowPolicy(debounce_s=5, max_new=6, context_items=6, context_sp
 
 def policy_for(thread_id: str) -> WindowPolicy:
     src = thread_id.split(":", 1)[0]
-    if src == "room":
+    if src in ("room", "phone_room"):
         return ROOM_POLICY
     if src in SPEECH_SOURCES:
         return SPEECH_POLICY
@@ -69,6 +76,8 @@ class Classifier:
                                                [r["speaker"] for r in new_rows], created_at)
         open_tasks = [{"id": t["id"], "title": t["title"], "owner": t["owner"], "thread_name": t["thread_name"],
                        "watch": json.loads(t["watch"]), "same_thread": t["thread_id"] == thread_id} for t in candidates]
+        topics = self.store.topics_for(thread_id, [r["text"] for r in new_rows] + [new_rows[-1]["thread_name"] or ""],
+                                       [r["speaker"] for r in new_rows], created_at)
         prompt = build_user_prompt(
             new_rows[-1]["thread_name"],
             new_rows[-1]["source"],
@@ -76,6 +85,9 @@ class Classifier:
             [dict(r) for r in new_rows],
             already,
             open_tasks,
+            topics,
+            catalog.prompt_block(self.store),
+            LIVE_ONLY,
         )
         ids = [r["id"] for r in new_rows]
         run_id = self.store.start_run(thread_id, ids, self.backend.model, self.backend.name)
@@ -86,6 +98,8 @@ class Classifier:
         dets = []
         if res.result is not None:
             for d in res.result.detections:
+                if d.intent_type not in LIVE_INTENTS:
+                    continue
                 if 1 <= d.event_ref <= len(new_rows):
                     dets.append((new_rows[d.event_ref - 1]["id"], d))
                 else:
@@ -97,10 +111,17 @@ class Classifier:
                 # only tasks we actually showed, and only real NEW items, can close a task
                 if r.task_id in offered and 1 <= r.event_ref <= len(new_rows):
                     ev = new_rows[r.event_ref - 1]
-                    if self.store.resolve_task(r.task_id, "classifier", ev["id"], r.evidence, r.outcome, at=ev["ts"]):
+                    if self.store.resolve_task(r.task_id, "classifier", ev["id"], r.evidence, r.outcome, at=ev["ts"],
+                                               status="dismissed" if r.kind == "not_needed" else "done"):
                         log.info("task %s resolved by event %s: %s", r.task_id, ev["id"], r.outcome)
                 else:
                     log.warning("ignoring resolution of task %s (not offered or bad ref %s)", r.task_id, r.event_ref)
+        if res.result is not None:
+            offered_topics = {t["id"] for t in topics}
+            for u in res.result.topics:
+                refs = [new_rows[i - 1]["id"] for i in u.event_refs if 1 <= i <= len(new_rows)]
+                tid = self.store.apply_topic(u, thread_id, refs, offered_topics, created_at)
+                log.info("topic %s %s: %s", tid, u.state, u.title)
         if res.error:
             log.warning("run %s on %s failed: %s", run_id, thread_id, res.error)
         return run_id, len(dets)

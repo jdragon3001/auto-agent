@@ -13,7 +13,12 @@ from autoagent import room
 from autoagent.models import Detection, Event
 
 DEFAULT_DB = Path.home() / ".autoagent" / "autoagent.db"
+TASK_MIN_CONFIDENCE = 0.6  # detections below this stay in the activity log but don't become tasks
 MAX_ATTEMPTS = 3  # after this many failed classifier runs, an event is given up on (no infinite paid retries)
+
+# Jack's latest "did the AI hear this right?" verdict on a detection `d`, and his note on it.
+LATEST_LABEL = """(select verdict from labels l where l.detection_id=d.id order by l.id desc limit 1) as verdict,
+                  (select note from labels l where l.detection_id=d.id order by l.id desc limit 1) as label_note"""
 
 SCHEMA = """
 create table if not exists events (
@@ -96,6 +101,129 @@ create table if not exists tasks (
 );
 create index if not exists tasks_status on tasks(status, created_at);
 
+create table if not exists topics (
+    id integer primary key,
+    title text not null,
+    state text not null default 'active',  -- active | waiting | closed
+    status text not null default '',       -- where things stand now
+    waiting_on text not null default '',
+    waiting_since real,
+    nudge_at real,                         -- when a follow-up becomes worth suggesting
+    nudge_action text not null default '',
+    nudge_rating text,                     -- want | dont_want
+    outcome text not null default '',
+    people text not null default '[]',
+    keywords text not null default '[]',
+    threads text not null default '[]',    -- every conversation it has come up in
+    created_at real not null,
+    updated_at real not null,
+    closed_at real,
+    closed_by text
+);
+create table if not exists topic_events (
+    topic_id integer not null references topics(id),
+    event_id integer not null references events(id),
+    primary key (topic_id, event_id)
+);
+
+-- A stretch of speech in one stream (the room, or one call) with no silence longer than the quiet window.
+create table if not exists conversations (
+    id integer primary key,
+    stream text not null,                  -- 'room' or a call thread id
+    start_ts real not null,
+    end_ts real not null,                  -- when the last words were spoken
+    last_received real not null,           -- when the last words reached the hub (phones upload late)
+    state text not null default 'open',    -- open | short | queued | writing | noted | failed
+    notes_id integer,                      -- the notes currently shown
+    noted_upto integer,                    -- newest event those notes were written from
+    stale integer not null default 0,      -- words arrived after the notes were written
+    attempts integer not null default 0,
+    next_try real,
+    error text,
+    created_at real not null,
+    closed_at real
+);
+create index if not exists conversations_stream on conversations(stream, end_ts);
+-- The kinds of action and the areas of Jack's life the AI picks from (see catalog.py).
+create table if not exists catalog (
+    type text not null,                    -- action | area
+    name text not null,
+    description text not null default '',
+    status text not null,                  -- approved | proposed | rejected
+    created_at real not null,
+    primary key (type, name)
+);
+
+create table if not exists conversation_notes (
+    id integer primary key,
+    conversation_id integer not null references conversations(id),
+    prompt_id integer,                     -- the notes prompt version that wrote these (null = built-in default)
+    model text,
+    created_at real not null,
+    title text not null,
+    kind text not null,
+    summary text not null,
+    notes text not null,
+    highlights text not null default '[]',
+    people text not null default '[]',
+    latency_ms integer,
+    input_tokens integer,
+    output_tokens integer
+);
+
+-- Every editable prompt, one row per saved version; the newest row of a name is the one in use.
+create table if not exists prompts (
+    id integer primary key,
+    name text not null,
+    body text not null,
+    note text not null default '',
+    created_at real not null
+);
+
+-- Jack's verdict on anything the AI produced, the raw material for tuning it.
+create table if not exists grades (
+    id integer primary key,
+    subject text not null,                 -- notes | ...
+    subject_id integer not null,
+    verdict text not null,                 -- good | bad
+    note text not null default '',         -- why, in his words
+    created_at real not null,
+    unique (subject, subject_id)
+);
+
+-- People whose voices are known, and the voiceprints that identify them.
+create table if not exists voices (
+    id integer primary key,
+    name text not null,
+    is_me integer not null default 0,
+    created_at real not null
+);
+create table if not exists voiceprints (
+    id integer primary key,
+    voice_id integer not null references voices(id) on delete cascade,
+    embedding text not null,               -- JSON unit vector
+    seconds real not null,
+    conversation_id integer,
+    source text not null,                  -- jack (named in the dashboard) | dictation (learned from his dictation)
+    created_at real not null
+);
+-- The voices heard in one conversation; events.speaker_cluster points here.
+create table if not exists conversation_speakers (
+    conversation_id integer not null references conversations(id),
+    cluster text not null,
+    seconds real not null,
+    embedding text not null,
+    voice_id integer references voices(id) on delete set null,
+    score real,                            -- similarity to the matched (or nearest) person
+    named_by text,                         -- auto | jack | dictation
+    primary key (conversation_id, cluster)
+);
+
+create table if not exists settings (
+    key text primary key,
+    value text not null
+);
+
 create table if not exists cursors (
     source text primary key,
     value text not null,
@@ -124,15 +252,27 @@ class Store:
             self.conn.execute("alter table events add column attempts integer not null default 0")
         if "dup_of" not in cols:  # set when another microphone already delivered the same words
             self.conn.execute("alter table events add column dup_of integer")
-        with self.conn:  # detections from before tasks existed become open tasks once
-            self.conn.execute(
-                """insert or ignore into tasks (detection_id, thread_id, thread_name, title, owner, intent_type, watch,
-                       people, created_at)
-                   select d.id, d.thread_id, e.thread_name, json_extract(d.data,'$.interpreted_intent'),
-                          json_extract(d.data,'$.owner'), d.intent_type, coalesce(json_extract(d.data,'$.watch_keywords'),'[]'),
-                          json_array(e.speaker), d.created_at
-                   from detections d join events e on e.id=d.event_id
-                   where d.action != 'none' and d.id not in (select detection_id from tasks)""")
+        tcols = {r[1] for r in self.conn.execute("pragma table_info(tasks)")}
+        for col in ("action", "action_summary", "agent_prompt", "rating", "topic_id", "rating_note", "area", "conversation_id"):  # actions: what the AI would do, and Jack's verdict
+            if tcols and col not in tcols:
+                self.conn.execute(f"alter table tasks add column {col} {'integer' if col.endswith('_id') else 'text'}")
+        if tcols and "action" not in tcols:
+            self.conn.execute("""update tasks set action=(select d.action from detections d where d.id=tasks.detection_id),
+                                 agent_prompt=(select json_extract(d.data,'$.agent_prompt') from detections d where d.id=tasks.detection_id)""")
+        if "speaker_cluster" not in cols:
+            self.conn.execute("alter table events add column speaker_cluster text")
+        ccols = {r[1] for r in self.conn.execute("pragma table_info(conversations)")}
+        for col, typ in (("speakers_error", "text"), ("diarized_at", "real"), ("title", "text"), ("continues_id", "integer"),
+                         ("checked_upto", "real"), ("closed_by", "text")):
+            if col not in ccols:
+                self.conn.execute(f"alter table conversations add column {col} {typ}")
+        if "conversation_id" not in cols:
+            self.conn.execute("alter table events add column conversation_id integer")
+            self.conn.execute("create index if not exists events_conversation on events(conversation_id)")
+        # notes interrupted by a restart are written again
+        self.conn.execute("update conversations set state='queued' where state='writing'")
+        if "skip" not in cols:  # kept for context and search, never classified (e.g. 'to_agent': dictated to an AI)
+            self.conn.execute("alter table events add column skip text")
         try:
             self.path.chmod(0o600)
         except OSError:
@@ -157,16 +297,43 @@ class Store:
             for e in events:
                 cur = self.conn.execute(
                     """insert or ignore into events
-                       (source, external_id, thread_id, thread_name, speaker, text, ts, meta, received_at)
-                       values (?,?,?,?,?,?,?,?,?)""",
+                       (source, external_id, thread_id, thread_name, speaker, text, ts, meta, received_at, skip)
+                       values (?,?,?,?,?,?,?,?,?,?)""",
                     (e.source, e.external_id, e.thread_id, e.thread_name, e.speaker, e.text, e.ts,
-                     json.dumps(e.meta), now),
+                     json.dumps(e.meta), now, "to_agent" if e.meta.get("to_agent") in (True, "true", "1") else None),
                 )
                 if cur.rowcount:
                     n += 1
+                    if e.source == "phone_mic" and e.thread_id.startswith("room:") and not self._phone_with_mac(cur.lastrowid):
+                        continue  # the phone is in another room: its words are their own conversation
                     if e.source in room.ROOM_SOURCES:
                         self._dedupe_room(cur.lastrowid)
             return n
+
+    def _phone_with_mac(self, event_id: int) -> bool:
+        """Place a new phone phrase: in the shared room thread (True), or, when the phone is
+        hearing a different conversation than the Mac, in the phone's own thread (False)."""
+        e = self.conn.execute("select id, ts from events where id=?", (event_id,)).fetchone()
+        since = e["ts"] - room.PLACE_WINDOW_S
+        lines = self.conn.execute(
+            """select id, source, text, ts, thread_id from events where source in ('phone_mic','mac_mic')
+               and ts between ? and ? and coalesce(skip,'') != 'to_agent'""", (since, e["ts"])).fetchall()
+        verdict = room.together([(r["ts"], r["text"]) for r in lines if r["source"] == "phone_mic"],
+                                [(r["ts"], r["text"]) for r in lines if r["source"] == "mac_mic"])
+        if verdict is None:  # no evidence: the phone stays where its last words went
+            last = self.conn.execute("""select thread_id from events where source='phone_mic' and id != ?
+                                        and ts between ? and ? order by ts desc limit 1""",
+                                     (event_id, e["ts"] - 15 * 60, e["ts"])).fetchone()
+            verdict = not (last and last["thread_id"].startswith("phone_room:"))
+        if verdict:
+            return True
+        # also move the phone's recent words that were heard only by the phone: they started this conversation
+        moved = [r["id"] for r in lines if r["source"] == "phone_mic" and r["thread_id"].startswith("room:")]
+        for i in moved + [event_id]:
+            ts = self.conn.execute("select ts from events where id=?", (i,)).fetchone()["ts"]
+            self.conn.execute("""update events set thread_id=?, thread_name=?, conversation_id=null
+                                 where id=? and dup_of is null""", (room.away_thread(ts), room.AWAY_THREAD_NAME, i))
+        return False
 
     def _dedupe_room(self, event_id: int) -> None:
         e = self.conn.execute("select id, source, thread_id, text, ts, run_id from events where id=?",
@@ -192,13 +359,13 @@ class Store:
         with self._lock:
             return self.conn.execute(
                 """select thread_id, count(*) n, max(ts) last_ts, max(received_at) last_received
-                   from events where run_id is null and dup_of is null group by thread_id"""
+                   from events where run_id is null and dup_of is null and skip is null group by thread_id"""
             ).fetchall()
 
     def pending_events(self, thread_id: str, limit: int) -> list[sqlite3.Row]:
         with self._lock:
             return self.conn.execute(
-                "select * from events where thread_id=? and run_id is null and dup_of is null order by ts, id limit ?",
+                "select * from events where thread_id=? and run_id is null and dup_of is null and skip is null order by ts, id limit ?",
                 (thread_id, limit),
             ).fetchall()
 
@@ -255,28 +422,50 @@ class Store:
                     [(run_id, i, MAX_ATTEMPTS) for i in event_ids],
                 )
             thread = self.conn.execute("select thread_id from runs where id=?", (run_id,)).fetchone()[0]
-            for eid, d in detections:
-                cur = self.conn.execute(
-                    """insert into detections (run_id, event_id, thread_id, created_at, intent_type, action, confidence, data)
-                       values (?,?,?,?,?,?,?,?)""",
-                    (run_id, eid, thread, now, d.intent_type, d.action, d.confidence, d.model_dump_json()),
-                )
-                if d.action != "none":
-                    ev = self.conn.execute("select thread_name, speaker from events where id=?", (eid,)).fetchone()
-                    self.conn.execute(
-                        """insert or ignore into tasks (detection_id, thread_id, thread_name, title, owner, intent_type,
-                           watch, people, created_at) values (?,?,?,?,?,?,?,?,?)""",
-                        (cur.lastrowid, thread, ev["thread_name"], d.interpreted_intent, d.owner, d.intent_type,
-                         json.dumps(d.watch_keywords[:8]), json.dumps([ev["speaker"]]), now),
-                    )
+            self._insert_detections(run_id, thread, detections, now)
 
-    def list_detections(self, limit: int = 200, min_conf: float = 0.0) -> list[dict]:
+    def _insert_detections(self, run_id: int, thread: str, detections: list, now: float,
+                           conversation_id: int | None = None) -> None:
+        """Log each detection; the confident ones become actions. Kinds and areas the catalog doesn't
+        have yet are proposed for Jack to review. Call inside a transaction."""
+        for eid, d in detections:
+            cur = self.conn.execute(
+                """insert into detections (run_id, event_id, thread_id, created_at, intent_type, action, confidence, data)
+                   values (?,?,?,?,?,?,?,?)""",
+                (run_id, eid, thread, now, d.intent_type, d.action, d.confidence, d.model_dump_json()),
+            )
+            if d.action != "none" and d.owner.lower() != "group" and d.confidence >= TASK_MIN_CONFIDENCE:
+                ev = self.conn.execute("select thread_name, speaker from events where id=?", (eid,)).fetchone()
+                self.conn.execute(
+                    """insert or ignore into tasks (detection_id, thread_id, thread_name, title, owner, intent_type,
+                       watch, people, created_at, action, action_summary, agent_prompt, area, conversation_id)
+                       values (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (cur.lastrowid, thread, ev["thread_name"], d.interpreted_intent, d.owner, d.intent_type,
+                     json.dumps(d.watch_keywords[:8]), json.dumps([ev["speaker"]]), now,
+                     d.action, d.action_summary, d.agent_prompt, d.area or None, conversation_id),
+                )
+                for type_, name in (("action", d.action), ("area", d.area)):
+                    if name:
+                        self.conn.execute("""insert or ignore into catalog(type, name, status, created_at)
+                                             values(?,?,'proposed',?)""", (type_, name, now))
+
+    def add_conversation_actions(self, conversation_id: int, thread: str, model: str,
+                                 detections: list, now: float) -> int:
+        """Actions pulled from a whole conversation once it was over (see conversations.py)."""
+        with self._lock, self.conn:
+            run_id = self.conn.execute(
+                """insert into runs (thread_id, started_at, model, backend, latency_ms) values (?,?,?,'conversation',0)""",
+                (thread, now, model)).lastrowid
+            self._insert_detections(run_id, thread, detections, now, conversation_id)
+        return run_id
+
+    def list_detections(self, limit: int = 200, min_conf: float = 0.0, untasked: bool = False) -> list[dict]:
+        """Detections, newest first. `untasked`: only those that did not become an action."""
         with self._lock:
             rows = self.conn.execute(
-                """select d.*, e.text as event_text, e.speaker, e.thread_name, e.source, e.ts as event_ts,
-                          (select verdict from labels l where l.detection_id=d.id order by l.id desc limit 1) as verdict
+                f"""select d.*, e.text as event_text, e.speaker, e.thread_name, e.source, e.ts as event_ts, {LATEST_LABEL}
                    from detections d join events e on e.id=d.event_id
-                   where d.confidence >= ?
+                   where d.confidence >= ? {"and not exists (select 1 from tasks t where t.detection_id=d.id)" if untasked else ""}
                    order by d.id desc limit ?""",
                 (min_conf, limit),
             ).fetchall()
@@ -346,6 +535,103 @@ class Store:
                 other.append(r)
         return (same + other)[:limit]
 
+    # ---- topics: ongoing matters ------------------------------------------
+    def topics_for(self, thread_id: str, texts: list[str], speakers: list[str], now: float,
+                   limit: int = 8, closed_within_days: float = 2) -> list[dict]:
+        """Topics a new batch might move forward: open ones from this conversation first, then ones from
+        anywhere whose people or keywords show up (a matter can move from a text to a call to Slack).
+        Recently closed ones from this conversation too, so they can be reopened."""
+        rows = self.query("""select * from topics where state != 'closed' or closed_at >= ?
+                             order by updated_at desc limit 300""", (now - closed_within_days * 86400,))
+        blob = " ".join(texts).lower() + " " + thread_id.lower()
+        who = {x.lower().split()[0] for x in speakers if x and x not in ("me", "mic", "others")}
+        same, other = [], []
+        for r in rows:
+            t = self._topic(r)
+            if thread_id in t["threads"]:
+                same.append({**t, "same_thread": True})
+            elif t["state"] != "closed":
+                kws = [k.lower() for k in t["keywords"] if len(k) > 2]
+                ppl = {p.lower().split()[0] for p in t["people"] if p}
+                if any(k in blob for k in kws) or (who & ppl) or any(p in blob for p in ppl if len(p) > 2):
+                    other.append({**t, "same_thread": False})
+        return (same + other)[:limit]
+
+    @staticmethod
+    def _topic(r) -> dict:
+        t = dict(r)
+        for k in ("people", "keywords", "threads"):
+            t[k] = json.loads(t[k])
+        return t
+
+    def apply_topic(self, u, thread_id: str, event_ids: list[int], offered: set[int], now: float) -> int:
+        """Create or update a topic from a classifier TopicUpdate. Returns its id."""
+        with self._lock, self.conn:
+            old = None
+            if u.topic_id in offered:
+                old = self.conn.execute("select * from topics where id=?", (u.topic_id,)).fetchone()
+            waiting = u.state == "waiting"
+            nudge_at = now + u.nudge_after_days * 86400 if waiting and u.nudge_after_days is not None else None
+            if old is None:
+                cur = self.conn.execute(
+                    """insert into topics (title, state, status, waiting_on, waiting_since, nudge_at, nudge_action, outcome,
+                       people, keywords, threads, created_at, updated_at, closed_at, closed_by)
+                       values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (u.title, u.state, u.status, u.waiting_on if waiting else "", now if waiting else None, nudge_at,
+                     u.nudge_action if waiting else "", u.outcome, json.dumps(u.people[:12]), json.dumps(u.keywords[:8]),
+                     json.dumps([thread_id]), now, now, now if u.state == "closed" else None,
+                     "classifier" if u.state == "closed" else None))
+                tid = cur.lastrowid
+            else:
+                t = self._topic(old)
+                still_waiting = waiting and old["state"] == "waiting" and old["waiting_on"] == u.waiting_on
+                self.conn.execute(
+                    """update topics set title=?, state=?, status=?, waiting_on=?, waiting_since=?, nudge_at=?,
+                       nudge_action=?, nudge_rating=?, outcome=?, people=?, keywords=?, threads=?, updated_at=?,
+                       closed_at=?, closed_by=? where id=?""",
+                    (u.title or old["title"], u.state, u.status, u.waiting_on if waiting else "",
+                     (old["waiting_since"] if still_waiting else now) if waiting else None,
+                     nudge_at, u.nudge_action if waiting else "", old["nudge_rating"] if still_waiting else None,
+                     u.outcome or old["outcome"], json.dumps(list(dict.fromkeys(t["people"] + u.people))[:12]),
+                     json.dumps(list(dict.fromkeys(t["keywords"] + u.keywords))[:10]),
+                     json.dumps(list(dict.fromkeys(t["threads"] + [thread_id]))), now,
+                     now if u.state == "closed" else None, "classifier" if u.state == "closed" else None, old["id"]))
+                tid = old["id"]
+            for eid in event_ids:
+                self.conn.execute("insert or ignore into topic_events (topic_id, event_id) values (?,?)", (tid, eid))
+                self.conn.execute("""update tasks set topic_id=? where topic_id is null and detection_id in
+                                     (select id from detections where event_id=?)""", (tid, eid))
+            return tid
+
+    def list_topics(self, state: str | None = None, limit: int = 200) -> list[dict]:
+        sql, args = "select * from topics", []
+        if state == "open":
+            sql += " where state != 'closed'"
+        elif state:
+            sql += " where state=?"
+            args.append(state)
+        sql += " order by updated_at desc limit ?"
+        args.append(limit)
+        out = []
+        for r in self.query(sql, args):
+            t = self._topic(r)
+            t["actions"] = [dict(a) for a in self.query(
+                "select id, action, action_summary, title, status, rating from tasks where topic_id=? order by created_at",
+                (t["id"],))]
+            t["nudge_due"] = bool(t["state"] == "waiting" and t["nudge_at"] and t["nudge_at"] <= time.time())
+            out.append(t)
+        return out
+
+    def set_topic_state(self, topic_id: int, state: str) -> bool:
+        with self._lock, self.conn:
+            if state == "closed":
+                cur = self.conn.execute("update topics set state='closed', closed_at=?, closed_by='user', updated_at=? where id=?",
+                                        (time.time(), time.time(), topic_id))
+            else:
+                cur = self.conn.execute("update topics set state='active', closed_at=null, closed_by=null, updated_at=? where id=?",
+                                        (time.time(), topic_id))
+            return cur.rowcount > 0
+
     def resolve_task(self, task_id: int, by: str, event_id: int | None = None, evidence: str | None = None,
                      outcome: str | None = None, status: str = "done", at: float | None = None) -> bool:
         with self._lock, self.conn:
@@ -356,8 +642,8 @@ class Store:
             return cur.rowcount == 1
 
     def list_tasks(self, status: str | None = None, limit: int = 200) -> list[dict]:
-        sql = """select t.*, e.text as source_text, e.speaker as source_speaker, e.source as source, e.ts as source_ts,
-                        re.text as resolved_text
+        sql = f"""select t.*, e.text as source_text, e.speaker as source_speaker, e.source as source, e.ts as source_ts,
+                        re.text as resolved_text, d.data as det_data, {LATEST_LABEL}
                  from tasks t join detections d on d.id=t.detection_id join events e on e.id=d.event_id
                  left join events re on re.id=t.resolved_event_id"""
         args: list = []
@@ -370,6 +656,7 @@ class Store:
         for r in self.query(sql, args):
             item = dict(r)
             item["watch"], item["people"] = json.loads(item["watch"]), json.loads(item["people"])
+            item["det_data"] = json.loads(item["det_data"])
             out.append(item)
         return out
 
@@ -388,6 +675,40 @@ class Store:
                               "seconds_ago": round(time.time() - r["updated_at"])} for r in rows}
 
     # ---- cursors -------------------------------------------------------
+    # settings, prompts, grades: the knobs Jack tunes and the verdicts he gives
+
+    def setting(self, key: str, default: str) -> str:
+        r = self.query("select value from settings where key=?", (key,))
+        return r[0]["value"] if r else default
+
+    def set_setting(self, key: str, value: str) -> None:
+        self.execute("insert into settings(key, value) values(?,?) on conflict(key) do update set value=excluded.value",
+                     (key, value))
+
+    def prompt(self, name: str) -> sqlite3.Row | None:
+        r = self.query("select * from prompts where name=? order by id desc limit 1", (name,))
+        return r[0] if r else None
+
+    def save_prompt(self, name: str, body: str, note: str = "") -> int:
+        with self._lock, self.conn:
+            return self.conn.execute("insert into prompts(name, body, note, created_at) values(?,?,?,?)",
+                                     (name, body, note, time.time())).lastrowid
+
+    def prompt_versions(self, name: str) -> list[dict]:
+        return [dict(r) for r in self.query("select * from prompts where name=? order by id desc", (name,))]
+
+    def set_grade(self, subject: str, subject_id: int, verdict: str | None, note: str = "") -> None:
+        if verdict is None:
+            self.execute("delete from grades where subject=? and subject_id=?", (subject, subject_id))
+        else:
+            self.execute("""insert into grades(subject, subject_id, verdict, note, created_at) values(?,?,?,?,?)
+                            on conflict(subject, subject_id) do update set verdict=excluded.verdict, note=excluded.note,
+                            created_at=excluded.created_at""", (subject, subject_id, verdict, note, time.time()))
+
+    def grade(self, subject: str, subject_id: int) -> dict | None:
+        r = self.query("select verdict, note from grades where subject=? and subject_id=?", (subject, subject_id))
+        return dict(r[0]) if r else None
+
     def get_cursor(self, source: str) -> str | None:
         with self._lock:
             row = self.conn.execute("select value from cursors where source=?", (source,)).fetchone()

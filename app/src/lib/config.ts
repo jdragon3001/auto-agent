@@ -4,11 +4,32 @@ import { Platform } from 'react-native';
 export type HubConfig = { url: string; token: string };
 
 const KEY = 'aa.hub';
+const WEB_TOKEN = 'aa_token';
 
-// SecureStore is native-only; the web build (log viewer on Mac/Windows) uses localStorage.
+/**
+ * In a browser the dashboard is served by the hub itself, so the hub is this page's own address.
+ * The token arrives once in the link's #token= fragment (never sent to the server in a request
+ * line) and is kept in localStorage.
+ */
+function webConfig(): HubConfig | null {
+  const ls = globalThis.localStorage;
+  const loc = globalThis.location;
+  if (!loc) return null;
+  const m = loc.hash.match(/token=([^&]+)/);
+  if (m) {
+    ls?.setItem(WEB_TOKEN, decodeURIComponent(m[1]));
+    globalThis.history?.replaceState(null, '', loc.pathname + loc.search);
+  }
+  const token = ls?.getItem(WEB_TOKEN);
+  const url = process.env.EXPO_PUBLIC_HUB_URL || loc.origin;
+  return token ? { url: normalizeUrl(url), token } : null;
+}
+
+// SecureStore is native-only.
 export async function loadConfig(): Promise<HubConfig | null> {
+  if (Platform.OS === 'web') return webConfig();
   try {
-    const raw = Platform.OS === 'web' ? globalThis.localStorage?.getItem(KEY) : await SecureStore.getItemAsync(KEY);
+    const raw = await SecureStore.getItemAsync(KEY);
     if (!raw) return null;
     const c = JSON.parse(raw) as HubConfig;
     return c.url && c.token ? c : null;
@@ -21,7 +42,7 @@ export async function loadConfig(): Promise<HubConfig | null> {
 
 export async function saveConfig(c: HubConfig): Promise<void> {
   const raw = JSON.stringify({ url: normalizeUrl(c.url), token: c.token.trim() });
-  if (Platform.OS === 'web') globalThis.localStorage?.setItem(KEY, raw);
+  if (Platform.OS === 'web') globalThis.localStorage?.setItem(WEB_TOKEN, c.token.trim());
   else await SecureStore.setItemAsync(KEY, raw);
 }
 

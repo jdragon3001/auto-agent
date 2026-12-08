@@ -1,7 +1,8 @@
 appId: com.jdragon3001.autoagent
 ---
 - launchApp
-- tapOn: "Setup, tab.*"
+- tapOn: "More"
+- tapOn: "Hub pairing"
 - tapOn: "https://your-mac.*"
 - inputText: ${URL}
 - tapOn: "token"

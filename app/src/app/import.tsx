@@ -1,9 +1,9 @@
 import { router, useLocalSearchParams } from 'expo-router';
 import { useEffect, useRef, useState } from 'react';
-import { ActivityIndicator, Pressable, ScrollView, Text, View } from 'react-native';
+import { ActivityIndicator, View } from 'react-native';
 
 import Capture from '../../modules/capture/src/CaptureModule';
-import { useTheme } from '../lib/theme';
+import { Button, Card, Screen, Txt, space, useTheme } from '../ui';
 
 /** An audio file (e.g. a call recording) opened into the app: transcribe on device, send text to the hub. */
 export default function ImportScreen() {
@@ -27,25 +27,21 @@ export default function ImportScreen() {
   }, [file]);
 
   return (
-    <View style={{ flex: 1, backgroundColor: t.bg, padding: 20, gap: 12 }}>
+    <Screen>
       {!text && !err ? (
-        <View style={{ alignItems: 'center', gap: 12, marginTop: 60 }}>
-          <ActivityIndicator />
-          <Text style={{ color: t.muted }}>Transcribing on this iPhone…</Text>
+        <View style={{ alignItems: 'center', gap: space.m, marginTop: 60 }}>
+          <ActivityIndicator color={t.faint} />
+          <Txt tone="muted">Transcribing on this iPhone…</Txt>
         </View>
       ) : null}
-      {err ? <Text style={{ color: t.bad }}>Could not transcribe: {err}</Text> : null}
+      {err ? <Txt tone="bad">Could not transcribe: {err}</Txt> : null}
       {text ? (
-        <>
-          <Text style={{ color: t.text, fontWeight: '700', fontSize: 16 }}>Sent to the hub ({text.length} characters)</Text>
-          <ScrollView style={{ flex: 1 }}><Text style={{ color: t.text }}>{text}</Text></ScrollView>
-        </>
+        <Card style={{ gap: space.m }}>
+          <Txt v="heading">Sent to the hub ({text.length} characters)</Txt>
+          <Txt selectable>{text}</Txt>
+        </Card>
       ) : null}
-      {text || err ? (
-        <Pressable onPress={() => router.replace('/')} style={{ backgroundColor: t.accent, borderRadius: 10, padding: 12, alignItems: 'center' }}>
-          <Text style={{ color: 'white', fontWeight: '700' }}>Done</Text>
-        </Pressable>
-      ) : null}
-    </View>
+      {text || err ? <Button variant="primary" size="l" label="Done" onPress={() => router.replace('/listen')} style={{ marginTop: space.l }} /> : null}
+    </Screen>
   );
 }
