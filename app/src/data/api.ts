@@ -25,7 +25,8 @@ async function call<T>(cfg: HubConfig, path: string, init?: { method?: string; b
     }
     return (await r.json()) as T;
   } catch (e) {
-    if ((e as Error).name === 'AbortError') throw new Error('Hub not reachable. Is the Mac on and Tailscale connected?');
+    // A timeout or a network failure (no route, unknown host) both mean the Mac can't be reached.
+    if ((e as Error).name === 'AbortError' || e instanceof TypeError) throw new Error("Can't reach your Mac. Check that it's on and Tailscale is connected.");
     throw e;
   } finally {
     clearTimeout(timer);

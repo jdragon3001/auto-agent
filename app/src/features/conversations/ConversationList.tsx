@@ -49,7 +49,7 @@ export function ConversationList({ rows, error, selected, onOpen, refreshing, on
           <ErrorLine error={error} />
         </View>
       }
-      ListEmptyComponent={rows ? <Empty text={q ? 'Nothing matches.' : 'No conversations yet. They appear as soon as anyone speaks.'} /> : <Empty text="Loading…" />}
+      ListEmptyComponent={rows ? <Empty text={q ? 'Nothing matches.' : 'No conversations yet. They appear as soon as anyone speaks.'} /> : error ? undefined : <Empty text="Loading…" />}
       renderItem={({ item }) =>
         item.kind === 'day' ? (
           <View style={{ paddingHorizontal: wide ? 18 : 16, paddingTop: 14, paddingBottom: 6, borderBottomWidth: 1, borderBottomColor: t.line }}>

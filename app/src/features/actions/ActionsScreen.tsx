@@ -108,7 +108,7 @@ function ActionList({ tab, setTab, lists, rows, selected, onOpen, conf, setConf,
           <ErrorLine error={error} />
         </View>
       }
-      ListEmptyComponent={<Empty text={lists ? 'Nothing here.' : 'Loading…'} />}
+      ListEmptyComponent={lists ? <Empty text="Nothing here." /> : error ? undefined : <Empty text="Loading…" />}
       renderItem={({ item }) => <ActionRowView tab={tab} r={item} selected={wide && selected === item.id} onPress={() => onOpen(item.id)} />}
     />
   );
