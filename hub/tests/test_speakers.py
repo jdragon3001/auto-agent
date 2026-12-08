@@ -177,3 +177,29 @@ def test_the_phone_uploads_its_audio_to_the_hub(tmp_path):
     assert app.post("/api/audio/phone/..%2Fescape.caf", content=b"x", headers=h).status_code in (400, 404)
     assert app.post("/api/audio/phone/1796600000123.caf", content=b"x").status_code == 401
     assert app.post("/api/audio/phone/1796600000124.caf", content=b"", headers=h).status_code == 413
+
+
+def test_an_unnamed_voice_keeps_a_short_clip_to_hear_until_it_is_named(tmp_path):
+    import subprocess
+    mac = tmp_path / "audio" / "mac"
+    mac.mkdir(parents=True)
+    wav = tmp_path / "tone.wav"   # a minute of audio, stored the way the recorder stores it (AAC in CAF)
+    subprocess.run(["ffmpeg", "-nostdin", "-loglevel", "error", "-f", "lavfi", "-i", "sine=frequency=300:duration=60",
+                    "-ac", "1", "-ar", "16000", str(wav)], check=True)
+    subprocess.run(["afconvert", "-f", "caff", "-d", "aac", str(wav), str(mac / f"{int(T0 * 1000)}.caf")], check=True)
+    s, c, w = setup(tmp_path, Diarizer(JACK, SAM))
+    conversation(s)
+    c.tick(now=T0 + 30 * 20 + 11 * MIN)
+    app = TestClient(create_app(s, "tok", audio_root=tmp_path / "audio"))
+    h = {"Authorization": "Bearer tok"}
+    cid = s.query("select id from conversations")[0][0]
+    speakers = app.get(f"/api/conversations/{cid}", headers=h).json()["speakers"]
+    assert all(sp["clip"] for sp in speakers)
+    first, other = speakers[0]["cluster"], speakers[1]["cluster"]
+    clip = app.get(f"/api/conversations/{cid}/speakers/{first}/clip", headers=h)
+    assert clip.status_code == 200 and clip.headers["content-type"] == "audio/mp4" and len(clip.content) > 1000
+    assert app.get(f"/api/conversations/{cid}/speakers/{first}/clip").status_code == 401
+    assert app.get(f"/api/conversations/{cid}/speakers/..%2F..%2Fx/clip", headers=h).status_code == 404
+    app.post(f"/api/conversations/{cid}/speakers/{first}", headers=h, json={"name": "Sam"})
+    assert app.get(f"/api/conversations/{cid}/speakers/{first}/clip", headers=h).status_code == 404   # named: deleted
+    assert app.get(f"/api/conversations/{cid}/speakers/{other}/clip", headers=h).status_code == 200

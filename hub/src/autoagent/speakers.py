@@ -9,7 +9,8 @@ better than anyone else's; otherwise it stays "Speaker N". Jack names people fro
 which teaches their voice. His own voice is learned from the words he dictates to AI tools: only
 he talks while that key is held down.
 
-Then the audio is deleted. Audio not needed by any open conversation is deleted too, so nothing
+Then the audio is deleted, except a five-second clip of each voice nobody has named yet, so Jack
+can hear who it is; the clip goes as soon as that voice is named. Audio not needed by any open conversation is deleted too, so nothing
 older than the quiet window plus a couple of minutes stays on disk (six hours at most, enforced
 by the recorder as well).
 """
@@ -18,6 +19,7 @@ from __future__ import annotations
 
 import json
 import logging
+import shutil
 import math
 import os
 import subprocess
@@ -39,6 +41,7 @@ MARGIN = 0.08              # ...and must beat the next-best person by this much
 SAME_CLUSTER = 0.75        # a later stretch of the same conversation: a voice this close is the same one
 ME_FROM_DICTATION_S = 6.0  # dictated speech needed to learn Jack's voice from a conversation
 CHUNK_S = 60.0
+CLIP_S = 5.0              # how much of an unnamed voice is kept, so Jack can hear who it is
 
 
 # --- pure parts --------------------------------------------------------------------------------
@@ -103,6 +106,28 @@ def run_diarizer(start: float, end: float, audio_dir: Path) -> dict:
     return json.loads(out.stdout)
 
 
+def clip_span(segments: list[dict], speaker: str, starts: list[float]) -> tuple[float, float, float] | None:
+    """The longest stretch of one voice that lies inside a single kept minute: (file start, from, to),
+    at most CLIP_S long."""
+    best = None
+    for g in segments:
+        if g["speaker"] != speaker:
+            continue
+        for fs in starts:
+            a, b = max(g["start"], fs), min(g["end"], fs + CHUNK_S)
+            if b > a and (best is None or b - a > best[2] - best[1]):
+                best = (fs, a, b)
+    return best and (best[0], best[1], min(best[2], best[1] + CLIP_S))
+
+
+def cut_clip(src: Path, offset: float, seconds: float, out: Path) -> None:
+    ffmpeg = shutil.which("ffmpeg") or "/opt/homebrew/bin/ffmpeg"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run([ffmpeg, "-nostdin", "-loglevel", "error", "-y", "-ss", f"{offset:.3f}", "-t", f"{seconds:.3f}",
+                    "-i", str(src), "-ac", "1", "-c:a", "aac", "-b:a", "48k", str(out)],
+                   check=True, capture_output=True, timeout=60)
+
+
 class Speakers:
     def __init__(self, store: Store, diarize=run_diarizer, audio_root: Path = AUDIO_ROOT):
         self.store, self.diarize, self.audio_root = store, diarize, audio_root
@@ -158,7 +183,36 @@ class Speakers:
             s.conn.execute("update conversations set speakers_error=null, diarized_at=? where id=?", (now or time.time(), cid))
         self.learn_me_from_dictation(cid)
         self.name_voices(cid)
+        self.keep_clips(cid, self.audio_root / AUDIO_DIRS[mic], res.get("segments", []), rename)
         return None
+
+    def clip(self, cid: int, cluster: str) -> Path:
+        return self.audio_root / "clips" / f"{int(cid)}-{cluster}.m4a"
+
+    def keep_clips(self, cid: int, audio_dir: Path, segments: list[dict], rename: dict[str, str]) -> None:
+        """Keep a few seconds of each voice nobody has named yet; deleted once it is named."""
+        unnamed = {r["cluster"] for r in self.store.query(
+            "select cluster from conversation_speakers where conversation_id=? and voice_id is null", (cid,))}
+        starts = {}
+        for f in audio_dir.glob("*.caf"):
+            try:
+                starts[float(f.stem) / 1000] = f
+            except ValueError:
+                pass
+        for sid, cluster in rename.items():
+            if cluster not in unnamed or self.clip(cid, cluster).exists():
+                continue
+            span = clip_span(segments, sid, list(starts))
+            if not span:
+                continue
+            try:
+                cut_clip(starts[span[0]], span[1] - span[0], span[2] - span[1], self.clip(cid, cluster))
+            except Exception as e:
+                log.info("no clip for conversation %s voice %s: %s", cid, cluster, e)
+
+    def drop_named_clips(self, cid: int) -> None:
+        for r in self.store.query("select cluster from conversation_speakers where conversation_id=? and voice_id is not null", (cid,)):
+            self.clip(cid, r["cluster"]).unlink(missing_ok=True)
 
     def learn_me_from_dictation(self, cid: int) -> None:
         """The voice that did the dictating (only Jack holds the dictation key) is Jack's."""
@@ -198,6 +252,7 @@ class Speakers:
             vid, score = best_match(json.loads(sp["embedding"]), prints, threshold)
             s.execute("update conversation_speakers set voice_id=?, score=?, named_by='auto' where conversation_id=? and cluster=?",
                       (vid if sp["seconds"] >= MIN_NAMED_S else None, score, cid, sp["cluster"]))
+        self.drop_named_clips(cid)
 
     def set_name(self, cid: int, cluster: str, name: str | None, me: bool = False) -> bool:
         """Jack says who a voice is (or that it is nobody known): teaches that person's voice."""
@@ -223,6 +278,8 @@ class Speakers:
                       (vid, sp["embedding"], sp["seconds"], cid, "jack", time.time()))
         s.execute("update conversation_speakers set voice_id=?, score=null, named_by='jack' where conversation_id=? and cluster=?",
                   (vid, cid, cluster))
+        if vid:
+            self.clip(cid, cluster).unlink(missing_ok=True)
         return True
 
     def labels(self, cid: int) -> dict[str, dict]:
@@ -235,7 +292,8 @@ class Speakers:
         for sp in s.query("""select cs.*, v.name from conversation_speakers cs left join voices v on v.id=cs.voice_id
                              where conversation_id=?""", (cid,)):
             out[sp["cluster"]] = {"cluster": sp["cluster"], "name": sp["name"], "seconds": round(sp["seconds"], 1),
-                                  "score": sp["score"], "named_by": sp["named_by"]}
+                                  "score": sp["score"], "named_by": sp["named_by"],
+                                  "clip": not sp["name"] and self.clip(cid, sp["cluster"]).exists()}
         for cl in order + [c for c in out if c not in order]:
             if cl in out and not out[cl]["name"]:
                 n += 1

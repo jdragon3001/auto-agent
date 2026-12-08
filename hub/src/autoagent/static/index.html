@@ -387,6 +387,15 @@ async function showConv(id) {
 }
 
 // Who spoke: voices told apart on this Mac. Naming one teaches the hub that person's voice.
+async function playClip(cid, cluster) {
+  const r = await fetch(`/api/conversations/${cid}/speakers/${cluster}/clip`, { headers: { "Authorization": "Bearer " + TOKEN } });
+  if (!r.ok) return;
+  const url = URL.createObjectURL(await r.blob());
+  const a = new Audio(url);
+  a.onended = () => URL.revokeObjectURL(url);
+  a.play();
+}
+
 function speakersCard(c, post) {
   if (!c.speakers || !c.speakers.length) {
     if (c.stream.startsWith("phone_room")) return el("div", { class: "muted" }, "Speakers not separated: the iPhone hadn't sent its audio for this conversation (it sends it only while the AutoAgent app is listening).");
@@ -399,6 +408,7 @@ function speakersCard(c, post) {
     ...c.speakers.map(sp => {
       const name = el("input", { placeholder: "who is this?", style: "width:150px" });
       return el("div", { class: "row2 actions" }, el("b", {}, sp.label), el("span", { class: "muted" }, `${sp.seconds}s · ${how(sp)}`),
+        sp.clip ? el("button", { onclick: () => playClip(c.id, sp.cluster) }, "▶ hear") : null,
         el("button", { onclick: () => post(`/api/conversations/${c.id}/speakers/${sp.cluster}`, { me: true }) }, "this is me"),
         name, el("button", { onclick: () => name.value.trim() && post(`/api/conversations/${c.id}/speakers/${sp.cluster}`, { name: name.value }) }, "save name"),
         sp.name ? el("button", { onclick: () => post(`/api/conversations/${c.id}/speakers/${sp.cluster}`, { name: null }) }, "not them") : null);

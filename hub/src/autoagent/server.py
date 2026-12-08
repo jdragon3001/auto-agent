@@ -23,7 +23,7 @@ from autoagent.models import Event
 from autoagent import catalog, room, settings
 from autoagent.conversations import DEFAULT_NOTES_PROMPT, ConversationLoop, Conversations
 from autoagent.sources.imessage import IMessageSource
-from autoagent.speakers import AUDIO_ROOT
+from autoagent.speakers import AUDIO_ROOT, Speakers
 from autoagent.store import Store
 from autoagent.worker import Classifier, LiveWorker
 
@@ -253,7 +253,7 @@ def create_app(store: Store, token: str, audio_root: Path = AUDIO_ROOT) -> FastA
         store.execute("update topics set nudge_rating=? where id=?", (body.rating, topic_id))
         return {"ok": True}
 
-    conv = Conversations(store)
+    conv = Conversations(store, speakers=Speakers(store, audio_root=audio_root))
 
     @app.get("/api/conversations", dependencies=[Depends(auth)])
     def conversations(limit: int = Query(60, le=500)):
@@ -278,6 +278,14 @@ def create_app(store: Store, token: str, audio_root: Path = AUDIO_ROOT) -> FastA
             raise HTTPException(404)
         conv.speakers.name_voices(cid)  # other voices here may now be told apart from this one
         return {"ok": True}
+
+    @app.get("/api/conversations/{cid}/speakers/{cluster}/clip", dependencies=[Depends(auth)])
+    def speaker_clip(cid: int, cluster: str):
+        known = store.query("select 1 from conversation_speakers where conversation_id=? and cluster=?", (cid, cluster))
+        path = conv.speakers.clip(cid, cluster)
+        if not known or not path.is_file():
+            raise HTTPException(404)
+        return FileResponse(path, media_type="audio/mp4")
 
     @app.get("/api/voices", dependencies=[Depends(auth)])
     def voices():
