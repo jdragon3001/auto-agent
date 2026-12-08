@@ -6,7 +6,7 @@ import { clock, dayName, minutes, plural } from '../../data/format';
 import type { ConversationRow } from '../../data/types';
 import { Badge, Empty, Field, HStack, Icon, Row, Txt, space, useTheme, useWide } from '../../ui';
 import { ErrorLine } from '../common/HubGate';
-import { isQuiet, stateLabel, stateTone, titleOf } from './status';
+import { isQuiet, mediumOf, withWhom, stateLabel, stateTone, titleOf } from './status';
 
 type Item = { kind: 'day'; day: string } | { kind: 'conv'; c: ConversationRow };
 
@@ -65,6 +65,8 @@ export function ConversationList({ rows, error, selected, onOpen, refreshing, on
 
 function ConversationRowView({ c, selected, onPress }: { c: ConversationRow; selected: boolean; onPress: () => void }) {
   const n = c.notes;
+  const m = mediumOf(c.stream);
+  const who = withWhom({ ...c, people: n?.people });
   return (
     <Row onPress={onPress} selected={selected} dim={isQuiet(c)} a11yLabel={`${titleOf(c)}, ${clock(c.start_ts)}`} testID={`conv-${c.id}`}>
       <HStack align="baseline" gap={10}>
@@ -74,9 +76,10 @@ function ConversationRowView({ c, selected, onPress }: { c: ConversationRow; sel
       {n?.summary ? <Txt v="small" tone="muted" numberOfLines={2} style={{ marginTop: 2 }}>{n.summary}</Txt> : null}
       {c.continues ? <Txt v="label" weight="400" tone="faint" numberOfLines={1} style={{ marginTop: 4 }}>Continues “{c.continues.title}” from {clock(c.continues.start_ts)}</Txt> : null}
       <HStack wrap gap={6} style={{ marginTop: 8 }}>
-        <Badge label={stateLabel(c)} tone={stateTone(c)} />
+        <Badge label={m.name} icon={m.icon} tone="acc" />
+        {who ? <Txt v="label" weight="500" tone="muted" numberOfLines={1} style={{ flexShrink: 1 }}>{who}</Txt> : null}
+        {c.state !== 'noted' || c.stale ? <Badge label={stateLabel(c) + (c.stale ? ' · out of date' : '')} tone={stateTone(c)} /> : null}
         {n && n.kind !== 'conversation' ? <Badge label={n.kind} /> : null}
-        <Badge label={c.label} />
         <Txt v="label" weight="400" tone="faint" num>{minutes(c.start_ts, c.end_ts)} min · {plural(c.words, 'word')}</Txt>
         {c.n_actions ? <Txt v="label" weight="400" tone="faint">· {plural(c.n_actions, 'action')}</Txt> : null}
         {n?.grade ? <Icon name={n.grade.verdict === 'good' ? 'thumbs-up' : 'thumbs-down'} size={12} tone={n.grade.verdict === 'good' ? 'ok' : 'bad'} /> : null}

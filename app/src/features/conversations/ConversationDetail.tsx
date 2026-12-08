@@ -10,7 +10,7 @@ import {
 } from '../../ui';
 import { ErrorLine } from '../common/HubGate';
 import { SpeakersPanel } from './SpeakersPanel';
-import { stateTone, statusLine } from './status';
+import { mediumOf, stateTone, statusLine, withWhom } from './status';
 import { Transcript } from './Transcript';
 
 type Tab = 'notes' | 'transcript' | 'speakers' | 'actions' | 'history';
@@ -25,11 +25,13 @@ export function ConversationDetail({ id, onBack, onOpen }: { id: number; onBack:
 
   const [cur, ...older] = c.versions;
   const words = c.transcript.reduce((n, l) => n + l.text.split(/\s+/).filter(Boolean).length, 0);
+  const m = mediumOf(c.stream);
+  const who = withWhom({ ...c, people: cur?.people });
   const canRewrite = ['noted', 'failed', 'short'].includes(c.state);
   const tabs = [
     { key: 'notes' as Tab, label: 'Notes' },
     { key: 'transcript' as Tab, label: 'Transcript', count: c.transcript.length },
-    { key: 'speakers' as Tab, label: 'Speakers', count: c.speakers.length },
+    ...(m.spoken ? [{ key: 'speakers' as Tab, label: 'Speakers', count: c.speakers.length }] : []),
     { key: 'actions' as Tab, label: 'Actions', count: c.actions.length },
     ...(older.length ? [{ key: 'history' as Tab, label: 'Earlier notes', count: older.length }] : []),
   ];
@@ -40,9 +42,11 @@ export function ConversationDetail({ id, onBack, onOpen }: { id: number; onBack:
       <Header
         back={<BackButton label="Conversations" onPress={onBack} />}
         title={cur?.title || c.title || 'Untitled conversation'}
-        meta={`${when} – ${clock(c.end_ts)} · ${minutes(c.start_ts, c.end_ts)} min · ${c.label} · ${words.toLocaleString()} words`}
+        meta={`${when} – ${clock(c.end_ts)} · ${minutes(c.start_ts, c.end_ts)} min · ${words.toLocaleString()} words`}
         right={canRewrite ? <Button icon="refresh-cw" label={cur ? 'Rewrite notes' : 'Write notes anyway'} onPress={() => act.run((a) => a.rewrite(id), reload)} /> : null}>
-        <HStack wrap gap={6}>
+        <HStack wrap gap={6} align="center">
+          <Badge label={m.name} icon={m.icon} tone="acc" />
+          {who ? <Txt v="small" weight="500" tone="muted">with {who}</Txt> : null}
           <Badge label={statusLine({ ...c, hasNotes: !!cur, closes_at: null })} tone={stateTone(c)} />
           {cur && cur.kind !== 'conversation' ? <Badge label={cur.kind} /> : null}
         </HStack>

@@ -1,16 +1,18 @@
 import { View } from 'react-native';
 
+import { Icon, type IconName } from './Icon';
 import { Txt } from './Text';
 import { useTheme } from './theme';
 
 export type BadgeTone = 'neutral' | 'acc' | 'ok' | 'warn' | 'bad';
 
 /** A short status or category tag. */
-export function Badge({ label, tone = 'neutral' }: { label: string; tone?: BadgeTone }) {
+export function Badge({ label, tone = 'neutral', icon }: { label: string; tone?: BadgeTone; icon?: IconName }) {
   const t = useTheme();
   const c = { neutral: [t.sunk, 'muted'], acc: [t.accBg, 'acc'], ok: [t.okBg, 'ok'], warn: [t.warnBg, 'warn'], bad: [t.badBg, 'bad'] }[tone] as [string, 'muted'];
   return (
-    <View style={{ backgroundColor: c[0], borderRadius: 5, paddingHorizontal: 7, minHeight: 20, justifyContent: 'center', alignSelf: 'flex-start' }}>
+    <View style={{ backgroundColor: c[0], borderRadius: 5, paddingHorizontal: 7, minHeight: 20, flexDirection: 'row', alignItems: 'center', gap: 4, alignSelf: 'flex-start' }}>
+      {icon ? <Icon name={icon} size={11} tone={c[1]} /> : null}
       <Txt v="label" tone={c[1]} weight="500" numberOfLines={1}>{label}</Txt>
     </View>
   );
