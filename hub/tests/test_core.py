@@ -263,3 +263,21 @@ def test_stale_listening_device_flagged(client):
     s.execute("update devices set updated_at=updated_at-900")
     health = c.get("/api/stats", headers=h).json()["health"]
     assert health["device:iphone"]["ok"] is False and "silent for 15 min" in health["device:iphone"]["error"]
+
+
+def test_the_dashboard_is_the_app_web_build_served_as_a_single_page_app(tmp_path, monkeypatch):
+    from autoagent import server
+    web = tmp_path / "web"
+    (web / "_expo" / "static").mkdir(parents=True)
+    (web / "index.html").write_text("<html>app</html>")
+    (web / "_expo" / "static" / "a.js").write_text("js")
+    (tmp_path / "secret.txt").write_text("no")
+    monkeypatch.setattr(server, "WEB", web)
+    app = TestClient(server.create_app(Store(tmp_path / "a.db"), "tok"))
+    assert app.get("/").text == "<html>app</html>"
+    assert app.get("/conversations/12").text == "<html>app</html>"            # deep links load the app
+    r = app.get("/_expo/static/a.js")
+    assert r.text == "js" and "immutable" in r.headers["cache-control"]
+    assert app.get("/..%2Fsecret.txt").text == "<html>app</html>"             # never a file outside the build
+    assert app.get("/api/nope").status_code == 404
+    assert app.get("/api/stats").status_code == 401

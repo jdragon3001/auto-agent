@@ -9,6 +9,7 @@ appId: com.jdragon3001.autoagent
     visible: "Paired\\..*"
     timeout: 20000
 - tapOn: "Done"
+- tapOn: "Listen"
 - assertVisible: "Hub: .*"
 - tapOn: "Type a note.*"
 - inputText: "I'll look into what a poster printer would cost and send Alex the options tomorrow"

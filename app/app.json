@@ -15,7 +15,7 @@
         "UIBackgroundModes": [
           "audio"
         ],
-        "NSMicrophoneUsageDescription": "autoagent listens so it can notice things you say you'll do or want to look into. Audio is transcribed on this iPhone and never uploaded.",
+        "NSMicrophoneUsageDescription": "autoagent listens so it can notice things you say you'll do or want to look into. Speech is transcribed on this iPhone. Audio goes only to your own Mac, to tell voices apart, then is deleted.",
         "NSSpeechRecognitionUsageDescription": "Speech is transcribed on this iPhone so autoagent can log intents from conversations.",
         "LSSupportsOpeningDocumentsInPlace": false,
         "CFBundleDocumentTypes": [

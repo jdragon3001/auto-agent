@@ -32,7 +32,9 @@ log = logging.getLogger("autoagent.server")
 HEALTH: dict[str, dict] = {}
 TOKEN_FILE = Path.home() / ".autoagent" / "token"
 LINKS_FILE = Path.home() / ".autoagent" / "links.txt"
-STATIC = Path(__file__).parent / "static"
+# The dashboard is the app's web build (app/ in this repo, `npm run build:web`), served as a
+# single-page app: any path that isn't a file in it gets its index.html.
+WEB = Path(os.environ.get("AUTOAGENT_WEB", Path(__file__).resolve().parents[3] / "app" / "dist"))
 REMOTE_SOURCES = {"phone_mic", "mac_mic", "mac_typed", "call_transcript", "manual", "slack", "gmail"}
 MAX_TEXT = 200_000   # whole call transcripts are accepted, then split into chunks
 CHUNK_CHARS = 1200
@@ -393,9 +395,21 @@ def create_app(store: Store, token: str, audio_root: Path = AUDIO_ROOT) -> FastA
                                             f"(last state: {d.get('state')})", "hint": "open autoagent on the phone to resume"}
         return {**store.stats(), "health": health, "devices": devices}
 
-    @app.get("/")
-    def index():
-        return FileResponse(STATIC / "index.html", headers={"Cache-Control": "no-store"})
+    @app.api_route("/api/{rest:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE"], include_in_schema=False)
+    def no_such_api(rest: str):
+        raise HTTPException(404)
+
+    @app.get("/{path:path}", include_in_schema=False)
+    def web(path: str):
+        root = WEB.resolve()
+        f = (root / path).resolve()
+        if path and f.is_file() and f.is_relative_to(root):
+            # built files have content hashes in their names, so they never change
+            cache = "public, max-age=31536000, immutable" if path.startswith("_expo/") else "no-cache"
+            return FileResponse(f, headers={"Cache-Control": cache})
+        if not (root / "index.html").is_file():
+            return JSONResponse({"error": "dashboard not built: run `npm run build:web` in app/"}, status_code=503)
+        return FileResponse(root / "index.html", headers={"Cache-Control": "no-store"})
 
     @app.exception_handler(Exception)
     def err(_, exc):  # never leak stack traces to clients

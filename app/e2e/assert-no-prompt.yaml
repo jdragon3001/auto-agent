@@ -2,4 +2,4 @@
 appId: com.jdragon3001.autoagent
 ---
 - assertNotVisible: "Pair with this hub\\?"
-- assertVisible: "Not paired with a hub.*"
+- assertVisible: "Not connected to your hub"
