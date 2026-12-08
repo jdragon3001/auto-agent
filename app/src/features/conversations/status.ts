@@ -25,7 +25,8 @@ export function statusLine(c: Pick<ConversationRow, 'state' | 'closes_at' | 'sta
 /** Conversations that aren't really conversations read quieter in the list. */
 export const isQuiet = (c: ConversationRow) => c.state === 'short' || !!(c.notes && ['media', 'noise', 'dictation'].includes(c.notes.kind));
 
-export const titleOf = (c: ConversationRow) => c.notes?.title || c.title || (c.state === 'open' ? 'In progress' : 'Untitled conversation');
+export const titleOf = (c: ConversationRow) => c.notes?.title || c.title
+  || (isDictation(c) ? `Dictation to ${c.dictated_to.join(', ')}` : c.state === 'open' ? 'In progress' : 'Untitled conversation');
 
 type Medium = { name: string; icon: IconName; spoken: boolean };
 const MEDIA: Record<string, Medium> = {
@@ -37,13 +38,20 @@ const MEDIA: Record<string, Medium> = {
   room: { name: 'In person', icon: 'mic', spoken: true },
   phone_room: { name: 'In person · iPhone', icon: 'smartphone', spoken: true },
 };
+const DICTATION: Medium = { name: 'Dictation', icon: 'edit-3', spoken: true };
 
-/** How a conversation happened: texts, a call, or talk picked up by the microphones. */
-export const mediumOf = (stream: string): Medium => MEDIA[stream.split(':')[0]] ?? { name: 'Spoken', icon: 'mic', spoken: true };
+type Who = Pick<ConversationRow, 'stream' | 'label' | 'words' | 'dictated_words' | 'dictated_to'>;
 
-/** Who the conversation was with: the thread for messages and calls, the people the notes name for talk in a room. */
-export function withWhom(c: Pick<ConversationRow, 'stream' | 'label'> & { people?: string[] }) {
+/** Mostly words spoken into an AI app (e.g. Claude Code via Vowen), not to a person. */
+export const isDictation = (c: Who) => c.dictated_words > 0 && c.dictated_words * 2 >= c.words;
+
+/** How a conversation happened: texts, a call, talk in the room, or dictation to an AI app. */
+export const mediumOf = (c: Who): Medium => (isDictation(c) ? DICTATION : MEDIA[c.stream.split(':')[0]] ?? { name: 'Spoken', icon: 'mic', spoken: true });
+
+/** Who it was with, as a phrase: "with Robert Smith", "to Claude Code", or null when nobody is known. */
+export function withWhom(c: Who, people?: string[]) {
+  if (isDictation(c)) return `to ${c.dictated_to.join(', ')}`;
   const s = c.stream.split(':')[0];
-  if (s === 'room' || s === 'phone_room') return c.people?.length ? c.people.join(', ') : null;
-  return c.label;
+  if (s === 'room' || s === 'phone_room') return people?.length ? `with ${people.join(', ')}` : null;
+  return `with ${c.label}`;
 }

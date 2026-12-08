@@ -113,9 +113,11 @@ def test_a_brief_exchange_gets_a_transcript_but_no_notes(tmp_path):
 
 def test_words_dictated_to_an_ai_do_not_count_toward_notes(tmp_path):
     s, c, w = setup(tmp_path)
-    talk(s, T0, 10, to_agent="true")                      # 20 lines dictated into Claude, nothing said to a person
+    talk(s, T0, 10, to_agent="true", agent="Claude Code in Ghostty, via Vowen")  # dictated into Claude, nothing said to a person
     c.tick(now=T0 + 40 * MIN)
     assert states(s) == ["short"] and w.calls == []
+    row = c.list()[0]
+    assert row["dictated_to"] == ["Claude Code"] and row["dictated_words"] == row["words"] > 0
 
 
 def test_room_talk_past_midnight_is_one_conversation(tmp_path):

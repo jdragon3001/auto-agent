@@ -10,7 +10,7 @@ import {
 } from '../../ui';
 import { ErrorLine } from '../common/HubGate';
 import { SpeakersPanel } from './SpeakersPanel';
-import { mediumOf, stateTone, statusLine, withWhom } from './status';
+import { isDictation, mediumOf, stateTone, statusLine, titleOf, withWhom } from './status';
 import { Transcript } from './Transcript';
 
 type Tab = 'notes' | 'transcript' | 'speakers' | 'actions' | 'history';
@@ -24,9 +24,8 @@ export function ConversationDetail({ id, onBack, onOpen }: { id: number; onBack:
   if (!c) return <Screen><BackButton label="Conversations" onPress={onBack} /><ErrorLine error={error} />{error ? null : <Empty text="Loading…" />}</Screen>;
 
   const [cur, ...older] = c.versions;
-  const words = c.transcript.reduce((n, l) => n + l.text.split(/\s+/).filter(Boolean).length, 0);
-  const m = mediumOf(c.stream);
-  const who = withWhom({ ...c, people: cur?.people });
+  const m = mediumOf(c);
+  const who = withWhom(c, cur?.people);
   const canRewrite = ['noted', 'failed', 'short'].includes(c.state);
   const tabs = [
     { key: 'notes' as Tab, label: 'Notes' },
@@ -41,13 +40,13 @@ export function ConversationDetail({ id, onBack, onOpen }: { id: number; onBack:
     <Screen pad={false} maxWidth={4000} refreshing={loading} onRefresh={reload}>
       <Header
         back={<BackButton label="Conversations" onPress={onBack} />}
-        title={cur?.title || c.title || 'Untitled conversation'}
-        meta={`${when} – ${clock(c.end_ts)} · ${minutes(c.start_ts, c.end_ts)} min · ${words.toLocaleString()} words`}
+        title={cur?.title || titleOf(c)}
+        meta={`${when} – ${clock(c.end_ts)} · ${minutes(c.start_ts, c.end_ts)} min · ${c.words.toLocaleString()} words`}
         right={canRewrite ? <Button icon="refresh-cw" label={cur ? 'Rewrite notes' : 'Write notes anyway'} onPress={() => act.run((a) => a.rewrite(id), reload)} /> : null}>
         <HStack wrap gap={6} align="center">
           <Badge label={m.name} icon={m.icon} tone="acc" />
-          {who ? <Txt v="small" weight="500" tone="muted">with {who}</Txt> : null}
-          <Badge label={statusLine({ ...c, hasNotes: !!cur, closes_at: null })} tone={stateTone(c)} />
+          {who ? <Txt v="small" weight="500" tone="muted">{who}</Txt> : null}
+          {c.state === 'short' && isDictation(c) ? null : <Badge label={statusLine({ ...c, hasNotes: !!cur, closes_at: null })} tone={stateTone(c)} />}
           {cur && cur.kind !== 'conversation' ? <Badge label={cur.kind} /> : null}
         </HStack>
         {c.continues ? <LinkLine text={`Continues “${c.continues.title}” from ${clock(c.continues.start_ts)}`} onPress={() => onOpen(c.continues!.id)} /> : null}
@@ -56,7 +55,7 @@ export function ConversationDetail({ id, onBack, onOpen }: { id: number; onBack:
       <Tabs items={tabs} value={tab} onChange={setTab} inset={wide ? 28 : 16} />
       <Body>
         <ErrorLine error={act.error || error} />
-        {tab === 'notes' ? (cur ? <NotesView key={`${cur.id}-${cur.grade?.note ?? ''}`} n={cur} onChange={reload} /> : <Empty text={statusLine({ ...c, hasNotes: false })} />) : null}
+        {tab === 'notes' ? (cur ? <NotesView key={`${cur.id}-${cur.grade?.note ?? ''}`} n={cur} onChange={reload} /> : <Empty text={c.state === 'short' && isDictation(c) ? 'Dictated to an AI app, so no notes were written.' : statusLine({ ...c, hasNotes: false })} />) : null}
         {tab === 'transcript' ? <Transcript lines={c.transcript} /> : null}
         {tab === 'speakers' ? <SpeakersPanel c={c} onChange={reload} /> : null}
         {tab === 'actions' ? <ConversationActions c={c} /> : null}

@@ -51,7 +51,7 @@ export type ConvLink = { id: number; title: string; start_ts: number };
 export type ConvState = 'open' | 'closing' | 'short' | 'queued' | 'writing' | 'noted' | 'failed';
 export type ConversationRow = {
   id: number; stream: string; start_ts: number; end_ts: number; state: ConvState; stale: number; error: string | null; title: string | null;
-  words: number; label: string; closes_at: number | null; notes: Notes | null; continues: ConvLink | null; n_actions: number;
+  words: number; dictated_words: number; dictated_to: string[]; label: string; closes_at: number | null; notes: Notes | null; continues: ConvLink | null; n_actions: number;
 };
 export type Speaker = { cluster: string; name: string | null; label: string; seconds: number; score: number | null; named_by: string | null; clip: boolean };
 export type Line = { id: number; ts: number; text: string; cluster: string | null; speaker: string; to_agent: string | null };

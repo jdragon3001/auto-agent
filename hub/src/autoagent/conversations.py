@@ -64,6 +64,11 @@ def words(text: str) -> int:
     return len(text.split())
 
 
+def app_name(to: str) -> str:
+    """'Claude Code' from ' (to Claude Code in Ghostty, via Vowen)'."""
+    return to.strip(" ()").removeprefix("to ").split(", via ")[0].split(" in ")[0] or "an AI assistant"
+
+
 class Highlight(BaseModel):
     quote: str = Field(description="What was said at the moment Jack flagged, close to verbatim")
     why: str = Field(description="What he wanted remembered, in a few words")
@@ -407,13 +412,19 @@ class Conversations:
         r = self.store.query("select thread_name from events where conversation_id=? limit 1", (c["id"],))
         return (r[0]["thread_name"] if r else None) or "Call"
 
+    def _words(self, cid: int) -> dict:
+        """All words said, and how many of them were dictated to an AI app, and to which."""
+        texts = self.store.query("select text, skip, meta from events where conversation_id=? and dup_of is null", (cid,))
+        told = [t for t in texts if t["skip"] == "to_agent"]
+        return {"words": sum(words(t["text"]) for t in texts), "dictated_words": sum(words(t["text"]) for t in told),
+                "dictated_to": list(dict.fromkeys(app_name(spoken_to(t)) for t in told))}
+
     def list(self, limit: int = 100) -> list[dict]:
         q = self.quiet_s()
         out = []
         for c in self.store.query("select * from conversations order by start_ts desc limit ?", (limit,)):
             d = dict(c)
-            texts = self.store.query("select text from events where conversation_id=? and dup_of is null", (c["id"],))
-            d["words"] = sum(words(t["text"]) for t in texts)
+            d |= self._words(c["id"])
             d["label"] = self._label(c)
             d["closes_at"] = max(c["end_ts"], c["last_received"]) + q if c["state"] == "open" else None
             n = self.store.query("select * from conversation_notes where id=?", (c["notes_id"],)) if c["notes_id"] else []
@@ -431,6 +442,7 @@ class Conversations:
             return None
         d = dict(c[0])
         d["label"] = self._label(c[0])
+        d |= self._words(cid)
         d["continues"] = self._link(c[0]["continues_id"])
         d["continued_by"] = [self._link(r["id"]) for r in self.store.query(
             "select id from conversations where continues_id=? order by start_ts", (cid,))]
