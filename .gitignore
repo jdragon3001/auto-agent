@@ -18,4 +18,31 @@ app/dist/
 
 # Xcode build output
 **/build/
+**/DerivedData/
+.DerivedData/
 *.xcresult
+*.xcuserstate
+
+# captured audio, recordings and logs
+*.wav
+*.m4a
+*.caf
+*.mp3
+*.mov
+*.mp4
+*.jsonl
+*.log
+
+# signing material
+*.p8
+*.p12
+*.mobileprovision
+
+# agent scaffolding and editor files
+.claude/
+.codegraph/
+.vscode/
+.cursor/
+AGENTS.md
+CLAUDE.md
+PLAN.md
