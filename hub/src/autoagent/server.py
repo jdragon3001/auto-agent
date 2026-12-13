@@ -11,20 +11,23 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import asynccontextmanager
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Literal
 
 import uvicorn
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from autoagent.models import Event
-from autoagent import catalog, room, settings
+from autoagent import catalog, mcp_tools, room, settings
 from autoagent.conversations import DEFAULT_NOTES_PROMPT, ConversationLoop, Conversations
+from autoagent.index import Index
 from autoagent.sources.imessage import IMessageSource
 from autoagent.speakers import AUDIO_ROOT, Speakers
-from autoagent.store import Store
+from autoagent.store import Store, iso_date
 from autoagent.worker import Classifier, LiveWorker
 
 log = logging.getLogger("autoagent.server")
@@ -88,8 +91,23 @@ class DeviceStatusIn(BaseModel):
 
 
 class TaskUpdate(BaseModel):
-    status: Literal["done", "dismissed", "open"]
+    """Any of: status (with outcome), due (YYYY-MM-DD, or null to clear it). Fields left out stay as they are."""
+    status: Literal["done", "dismissed", "open"] | None = None
     outcome: str | None = Field(default=None, max_length=2000)
+    due: str | None = None
+
+    @field_validator("due")
+    @classmethod
+    def _real_date(cls, v):
+        if v is not None and iso_date(v) is None:
+            raise ValueError("due must be a calendar date like 2026-12-17")
+        return v
+
+
+class ContextIn(BaseModel):
+    """about: the general context; areas: area name -> its context. Either may be left out; '' clears."""
+    about: str | None = Field(default=None, max_length=catalog.ABOUT_CAP)
+    areas: dict[str, str] | None = None
 
 
 class CatalogIn(BaseModel):
@@ -145,7 +163,46 @@ AUDIO_NAME = re.compile(r"^\d{13}\.caf$")   # <unix ms of the first sample>.caf
 MAX_AUDIO_BYTES = 4 * 1024 * 1024        # a minute of the phone's compressed audio is ~0.2 MB
 
 
-def create_app(store: Store, token: str, audio_root: Path = AUDIO_ROOT) -> FastAPI:
+class _BearerOnly:
+    """Lets a request through to the wrapped ASGI app only with the hub's token."""
+
+    def __init__(self, app, token: str, before=None):
+        self.app, self.token, self.before = app, token, before
+
+    async def __call__(self, scope, receive, send):
+        got = dict(scope.get("headers") or []).get(b"authorization", b"").decode("latin-1")
+        if not secrets.compare_digest(got, f"Bearer {self.token}"):
+            await JSONResponse({"error": "bad token"}, status_code=401)(scope, receive, send)
+            return
+        if self.before:
+            self.before()
+        await self.app(scope, receive, send)
+
+
+def _mount_mcp(app: FastAPI, index: Index, conv: Conversations, token: str) -> None:
+    """The MCP server at /mcp (Streamable HTTP), behind the same token as the API."""
+    from mcp.server.transport_security import TransportSecuritySettings
+    from starlette.routing import Route
+
+    server = mcp_tools.build_server(index, conv=conv)
+    # DNS-rebinding protection only admits localhost Host headers, which would turn away the tailnet name; the
+    # token already stops a web page from using the endpoint, since a browser can't attach it for that page.
+    inner = server.streamable_http_app(streamable_http_path="/mcp", stateless_http=True, json_response=True,
+                                       transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False))
+    app.router.routes.insert(0, Route("/mcp", endpoint=_BearerOnly(
+        inner.routes[0].endpoint, token,   # Jack's context can change any time: each request reads it fresh
+        lambda: setattr(server._lowlevel_server, "instructions", mcp_tools.instructions(conv)))))
+
+    @asynccontextmanager
+    async def lifespan(_app):
+        async with server.session_manager.run():
+            yield
+
+    app.router.lifespan_context = lifespan
+
+
+def create_app(store: Store, token: str, audio_root: Path = AUDIO_ROOT, index: Index | None = None,
+               speakers: Speakers | None = None) -> FastAPI:
     app = FastAPI(title="autoagent hub", docs_url=None, redoc_url=None, openapi_url=None)
 
     def auth(authorization: str | None = Header(default=None)) -> None:
@@ -219,11 +276,90 @@ def create_app(store: Store, token: str, audio_root: Path = AUDIO_ROOT) -> FastA
     def tasks(status: Literal["open", "done", "dismissed"] | None = None, limit: int = Query(200, le=1000)):
         return store.list_tasks(status, limit)
 
+    @app.get("/api/tasks/{task_id}/context", dependencies=[Depends(auth)])
+    def task_context(task_id: int, before: int = Query(10, le=50), after: int = Query(10, le=50)):
+        """The message thread an action came from, around the line it was said on."""
+        r = store.query("""select e.id, e.thread_id, e.thread_name, e.ts from tasks t join detections d on d.id=t.detection_id
+                           join events e on e.id=d.event_id where t.id=?""", (task_id,))
+        if not r:
+            raise HTTPException(404)
+        e, cols = r[0], "id, speaker, text, ts, source"
+        older = store.query(f"select {cols} from events where thread_id=? and dup_of is null and (ts<? or (ts=? and id<=?)) "
+                            "order by ts desc, id desc limit ?", (e["thread_id"], e["ts"], e["ts"], e["id"], before + 1))[::-1]
+        newer = store.query(f"select {cols} from events where thread_id=? and dup_of is null and (ts>? or (ts=? and id>?)) "
+                            "order by ts, id limit ?", (e["thread_id"], e["ts"], e["ts"], e["id"], after))
+        return {"thread_id": e["thread_id"], "thread_name": e["thread_name"], "highlight_id": e["id"],
+                "messages": [dict(m) for m in older + newer]}
+
+    def _today(today: str | None) -> str:
+        if today and iso_date(today) is None:
+            raise HTTPException(422, "today must look like 2026-12-11")
+        return today or datetime.now().strftime("%Y-%m-%d")
+
+    @app.get("/api/tasks/due", dependencies=[Depends(auth)])
+    def tasks_due(today: str | None = None):
+        """Open actions due today or earlier: {today, overdue: [...], due_today: [...]}; the "Due" group."""
+        today = _today(today)
+        rows = store.list_tasks("open", 1000, "t.due is not null and t.due <= ?", (today,), "t.due, t.id")
+        return {"today": today, "overdue": [t for t in rows if t["due"] < today], "due_today": [t for t in rows if t["due"] == today]}
+
+    @app.get("/api/tasks/upcoming", dependencies=[Depends(auth)])
+    def tasks_upcoming(today: str | None = None, days: int = Query(60, ge=1, le=366)):
+        """Open actions due after today and within `days`, soonest first: what the iPhone schedules notifications from."""
+        today = _today(today)
+        end = (date.fromisoformat(today) + timedelta(days=days)).isoformat()
+        return store.list_tasks("open", 1000, "t.due > ? and t.due <= ?", (today, end), "t.due, t.id")
+
+    @app.get("/api/actions/ideas", dependencies=[Depends(auth)])
+    def ideas(status: Literal["open", "done", "dismissed"] = "open"):
+        """Ideas by project: each project's ideas split into soon (short_term, or no horizon yet) and future
+        (mid_term, long_term); ideas for products that don't exist yet (area 'New product') in their own list."""
+        rows = [t for t in store.list_tasks(status, 5000, "t.action='idea'", (), "t.created_at desc")]
+        future = lambda t: (t["det_data"].get("horizon") or "short_term") != "short_term"  # noqa: E731
+        projects: dict[str | None, dict] = {}
+        new_products = [t for t in rows if t["area"] == catalog.NEW_PRODUCT[0]]
+        for t in rows:
+            if t["area"] != catalog.NEW_PRODUCT[0]:
+                p = projects.setdefault(t["area"], {"area": t["area"], "soon": [], "future": []})
+                p["future" if future(t) else "soon"].append(t)
+        rest = [t for t in rows if t["area"] != catalog.NEW_PRODUCT[0]]
+        return {"projects": sorted(projects.values(), key=lambda p: (p["area"] is None, p["area"] or "")),
+                "new_products": new_products,
+                "counts": {"total": len(rows), "soon": sum(not future(t) for t in rest),
+                           "future": sum(future(t) for t in rest), "new_products": len(new_products)}}
+
+    @app.get("/api/context", dependencies=[Depends(auth)])
+    def get_context():
+        """What Jack told the AI: the general context and one per area, with the length caps."""
+        catalog.seed(store)
+        return {"about": catalog.get_context(store, "about"),
+                "areas": {r["name"]: catalog.get_context(store, r["name"]) for r in catalog.entries(store, catalog.AREA)
+                          if r["status"] != "rejected"},
+                "caps": {"about": catalog.ABOUT_CAP, "area": catalog.AREA_CAP}}
+
+    @app.post("/api/context", dependencies=[Depends(auth)])
+    def set_context(body: ContextIn):
+        known = {r["name"] for r in catalog.entries(store, catalog.AREA)}
+        for name, text in (body.areas or {}).items():
+            if name not in known:
+                raise HTTPException(404, f"no area named {name!r}")
+            if len(text) > catalog.AREA_CAP:
+                raise HTTPException(422, f"context for an area is at most {catalog.AREA_CAP} characters")
+        if body.about is not None:
+            catalog.set_context(store, "about", body.about)
+        for name, text in (body.areas or {}).items():
+            catalog.set_context(store, name, text)
+        return get_context()
+
     @app.post("/api/tasks/{task_id}", dependencies=[Depends(auth)])
     def update_task(task_id: int, body: TaskUpdate):
         if not store.query("select 1 from tasks where id=?", (task_id,)):
             raise HTTPException(404)
-        if body.status == "open":
+        if "due" in body.model_fields_set:
+            store.execute("update tasks set due=? where id=?", (iso_date(body.due), task_id))
+        if body.status is None:
+            pass
+        elif body.status == "open":
             store.execute("update tasks set status='open', resolved_at=null, resolved_by=null where id=?", (task_id,))
         else:
             store.execute("update tasks set status=?, resolved_at=?, outcome=coalesce(?, outcome), resolved_by='user' where id=?",
@@ -255,11 +391,24 @@ def create_app(store: Store, token: str, audio_root: Path = AUDIO_ROOT) -> FastA
         store.execute("update topics set nudge_rating=? where id=?", (body.rating, topic_id))
         return {"ok": True}
 
-    conv = Conversations(store, speakers=Speakers(store, audio_root=audio_root))
+    conv = Conversations(store, speakers=speakers or Speakers(store, audio_root=audio_root))
+    if index is not None:
+        _mount_mcp(app, index, conv, token)
 
     @app.get("/api/conversations", dependencies=[Depends(auth)])
     def conversations(limit: int = Query(60, le=500)):
         return conv.list(limit)
+
+    @app.get("/api/conversations/live", dependencies=[Depends(auth)])
+    def conversations_live():
+        return {"live": conv.live()}
+
+    @app.get("/api/conversations/{cid}/lines", dependencies=[Depends(auth)])
+    def conversation_lines(cid: int, after: int = 0):
+        d = conv.lines(cid, after)
+        if d is None:
+            raise HTTPException(404)
+        return d
 
     @app.get("/api/conversations/{cid}", dependencies=[Depends(auth)])
     def conversation(cid: int):
@@ -526,17 +675,16 @@ def pairing_link(public_url: str, token: str) -> str:
 def serve(store: Store, host: str, port: int, imessage: bool = True, backfill_minutes: float = 0,
           public_url: str | None = None, context: bool = True) -> None:
     token = load_token()
-    app = create_app(store, token)
+    ix = Index()
+    speakers = Speakers(store)   # shared: the loop follows who is talking, the app shows it
+    app = create_app(store, token, index=ix, speakers=speakers)
     threads = []
     if imessage:
         threads.append(IMessageWatcher(store, backfill_minutes=backfill_minutes))
     threads.append(WorkerLoop(LiveWorker(store, Classifier(store))))
-    threads.append(ConversationLoop(Conversations(store), HEALTH))
+    threads.append(ConversationLoop(Conversations(store, speakers=speakers), HEALTH))
     if context:
         from autoagent.context import FALLBACK_MODEL, ContextRunner, ContextWorker
-        from autoagent.index import Index
-
-        ix = Index()
         cw = ContextWorker(store, ContextRunner(), ix, fallback=ContextRunner(model=FALLBACK_MODEL))
         HEALTH["context"] = {"ok": True, "model": cw.runner.model}
         threads.append(cw)

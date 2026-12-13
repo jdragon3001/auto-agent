@@ -42,10 +42,11 @@ RETRY_AFTER_S = 300
 PREVIOUS_WITHIN_S = 2 * 3600       # an earlier conversation this close is shown to the notes writer
 EARLIER_MESSAGES = 15              # a message thread's lines before this conversation, shown as context
 EARLIER_MESSAGES_S = 24 * 3600
-RECENT_ACTIONS_S = 24 * 3600       # open actions this recent are shown so they aren't logged twice
+RECENT_ACTIONS_S = 7 * 86400       # open actions this recent are shown, numbered, so a restatement merges into one
 MAX_LOGGED = 60
 MAX_TRANSCRIPT_CHARS = 300_000     # ~75k tokens; longer transcripts keep their start and end
 NOTES_TIMEOUT_S = 900
+ASSIGN_EVERY_S = 2.0               # how soon a new line shows in its live conversation
 
 
 def stream_of(thread_id: str) -> str:
@@ -58,6 +59,9 @@ def stream_of(thread_id: str) -> str:
 
 def spoken(stream: str) -> bool:
     return stream.split(":", 1)[0] in SPEECH_SOURCES
+
+
+SPOKEN_SQL = "(" + " or ".join(f"stream='{p}' or stream like '{p}:%'" for p in sorted(SPEECH_SOURCES)) + ")"
 
 
 def words(text: str) -> int:
@@ -98,8 +102,11 @@ ACTIONS: the conversation is over, so you can see where each thread of it ended 
 everything {OWNER_NAME} would want on his list because of it. He would rather cross off a few extras than
 lose something he said, so read the whole transcript for these:
 - things he said he'd do, or that someone asked him to do ("I'll send it", "can you grab...")
-- things someone else said they'd send or do for him (owner = that person, kind waiting_on), e.g. "I'll send
-  you the password"
+- things someone else said they'd send or hand over to him (owner = that person, kind waiting_on), e.g.
+  "I'll send you the password"
+- someone (him or another person) saying they will START or DO something later, with no thing owed to him yet
+  ("I'll start the interviews next week once the fair ends", "I'll look at the lease after the holidays"): kind
+  follow_up, owner the one who said it, so he can check back. Set `due` for it, see DUE DATES below
 - things that ran out or need buying ("we're out of frozen ginger") -> shopping_list
 - subscriptions or bills to cancel or check ("I should stop my PS Plus", "I think I'm paying for their
   Google Workspace")
@@ -109,16 +116,31 @@ lose something he said, so read the whole transcript for these:
 - "we should" / "I want to" plans for his own projects that need a next step from him: a doc or guide to
   write, a post to draft, a dashboard or process to set up -> todo or draft_message
 - things he or others wondered about and wanted dug into -> research
+- ideas for something to build, add or try in one of his products, or for a new product, whether his or
+  offered to him -> idea, with area set to the product ("New product" if it doesn't exist yet), horizon and effort
 - favours he offered or was asked for at home ("help me bring the pillows down this week")
 Take the final word: when something was walked back or settled later, log where it ended up, or nothing.
 Skip only: what was done on the spot, plans that belong to other people with nothing for {OWNER_NAME},
-pure opinion or banter, TV or video audio, and anything in ALREADY ON HIS LIST. Write each action_summary so it
+pure opinion or banter, TV or video audio, and anything in ALREADY ON HIS LIST that the words add nothing to.
+ONE COMMITMENT IS ONE ACTION: ALREADY ON HIS LIST numbers each open action [T12]. When something said here is the
+same commitment as one of them (same person, same thing; e.g. he plans to change a card and later the other
+person says they'll do it today), still return it, with same_as = that number, so the words are added to the
+existing action; its kind should be the most specific that fits. Use same_as only for the same commitment,
+never for a similar one about something else; otherwise leave it null. Write each action_summary so it
 makes sense on its own. confidence: 0.6 or more for anything he would plausibly want on his list (only
 those become actions); lower only when you doubt he'd want it. Use ACTION KINDS and AREAS from the input.
 `at` is the time of the line it was said on. owner is who has to act: {OWNER_NAME} ('me') or the person's name.
 When speakers aren't separated, work out who from what is said (e.g. "Dad, send me the Plex password" ->
 owner Dad); use 'group' only for something everyone present will do together. No actions for media, dictation
 or noise.
+
+DUE DATES: `due` is YYYY-MM-DD, worked out from the day the line was said (the WHEN line and the time of the
+line), never from today's date. Always set it for follow_up; set it for any other action only when a deadline
+was said or is plain ("by Monday", "tonight", "this week"). "today", "tonight" and "this evening" = the very
+day the line was said (not the next one); "tomorrow" = the next day; a weekday = its next
+occurrence after the day said; "next week" with no day = the Thursday of the following week; "this weekend" =
+that Saturday; "in a couple of days" = +2; "end of the month" = the last day; "after X" with no date = your best
+estimate of when X is over. Leave it empty when no time was given or implied.
 
 """
 
@@ -162,6 +184,11 @@ VOICES_NOTE = (f"Speakers were told apart by voice on this Mac: names are recogn
                f"trust the content when it clearly contradicts a label.")
 
 
+def side(r) -> str:
+    """Which end of a call a told-apart voice was on: the voice alone doesn't say."""
+    return f" [{r['speaker']}]" if r["source"] == "call_transcript" and r["speaker"] in ("me", "others") else ""
+
+
 def build_notes_input(stream: str, thread_name: str | None, rows: list, previous: dict | None,
                       voices: dict[str, dict] | None = None, continues: dict | None = None,
                       catalog_block: str = "", logged: list[str] = (), earlier: list = ()) -> str:
@@ -185,7 +212,7 @@ def build_notes_input(stream: str, thread_name: str | None, rows: list, previous
     if logged:
         lines.append("ALREADY ON HIS LIST (from this conversation or lately from anywhere; don't log again):\n" + "\n".join(f"- {a}" for a in logged))
     body = [f"[{datetime.fromtimestamp(r['ts']).strftime('%H:%M:%S')}] "
-            f"{voices[r['speaker_cluster']]['label'] if r['speaker_cluster'] in voices else r['speaker']}"
+            f"{voices[r['speaker_cluster']]['label'] + side(r) if r['speaker_cluster'] in voices else r['speaker']}"
             f"{spoken_to(r)}: {redact(r['text'])}" for r in rows]
     text = "\n".join(body)
     if len(text) > MAX_TRANSCRIPT_CHARS:
@@ -331,8 +358,8 @@ class Conversations:
         backend = self.backend_factory(FRAME + (prompt["body"] if prompt else DEFAULT_NOTES_PROMPT), model)
         # what is already on his list: this conversation's actions, and anything opened lately from any
         # thread or microphone (the same plan often turns up in a room and in a text)
-        logged = [r["s"] for r in s.query(
-            """select coalesce(t.action_summary, t.title) s from tasks t join detections d on d.id=t.detection_id
+        logged = [f"[T{r['id']}] {r['s']} ({r['action']}; owner: {r['owner']}; {r['area'] or 'no area'})" for r in s.query(
+            """select t.id, t.action, t.owner, t.area, coalesce(t.action_summary, t.title) s from tasks t join detections d on d.id=t.detection_id
                join events e on e.id=d.event_id where e.conversation_id=?
                  or (t.status='open' and t.created_at >= ?) order by t.id desc limit ?""",
             (cid, (now or time.time()) - RECENT_ACTIONS_S, MAX_LOGGED))][::-1]
@@ -391,6 +418,14 @@ class Conversations:
         self.write_next(now)
         self.speakers.sweep(now, self.quiet_s())
 
+    def follow_speakers(self, now: float) -> None:
+        """Keep up with who is talking in the conversations still going on."""
+        going = self.store.query("select id, stream, state from conversations where state in ('open','closing','queued','writing')")
+        self.speakers.forget_live({c["id"] for c in going})
+        for c in going:
+            if c["state"] == "open" and spoken(c["stream"]):
+                self.speakers.follow(c["id"], self.transcript(c["id"]), now)
+
     # --- reading ---------------------------------------------------------------------------
 
     def _notes(self, r) -> dict:
@@ -422,7 +457,7 @@ class Conversations:
     def list(self, limit: int = 100) -> list[dict]:
         q = self.quiet_s()
         out = []
-        for c in self.store.query("select * from conversations order by start_ts desc limit ?", (limit,)):
+        for c in self.store.query(f"select * from conversations where {SPOKEN_SQL} order by start_ts desc limit ?", (limit,)):
             d = dict(c)
             d |= self._words(c["id"])
             d["label"] = self._label(c)
@@ -436,8 +471,40 @@ class Conversations:
             out.append(d)
         return out
 
+    def _line(self, r, voices: dict, live: dict[int, str]) -> dict:
+        cluster = r["speaker_cluster"] or live.get(r["id"])
+        return {"id": r["id"], "ts": r["ts"], "text": r["text"], "cluster": cluster,
+                "speaker": voices[cluster]["label"] if cluster in voices else r["speaker"],
+                "to_agent": spoken_to(r).strip(" ()") or None}
+
+    def lines(self, cid: int, after: int = 0) -> dict | None:
+        """Transcript lines ingested after event `after` (the `last_id` of the previous call), for following a
+        conversation as it goes. Same line shape as detail()["transcript"]; sort by ts when merging, since a
+        phone can upload older words late."""
+        c = self.store.query(f"select state from conversations where id=? and {SPOKEN_SQL}", (cid,))
+        if not c:
+            return None
+        voices, live = self.speakers.view(cid, c[0]["state"])
+        rows = self.store.query("""select id, thread_id, thread_name, source, speaker, text, ts, skip, meta, speaker_cluster
+                                   from events where conversation_id=? and dup_of is null and id > ? order by id""", (cid, after))
+        return {"state": c[0]["state"], "last_id": rows[-1]["id"] if rows else after,
+                "lines": [self._line(r, voices, live) for r in rows]}
+
+    def live(self) -> list[dict]:
+        """Spoken conversations still being listened to ('live') or being written up ('notes'). One small query;
+        polled every few seconds by the app header."""
+        out = []
+        for c in self.store.query(
+                f"""select c.id, c.stream, c.state, c.start_ts, c.end_ts, coalesce(n.title, c.title) title
+                    from conversations c left join conversation_notes n on n.id=c.notes_id
+                    where c.state in ('open','closing','queued','writing') and {SPOKEN_SQL.replace('stream', 'c.stream')}
+                    order by c.start_ts desc"""):
+            out.append({"id": c["id"], "stream": c["stream"], "state": "live" if c["state"] == "open" else "notes",
+                        "title": c["title"] or None, "started": c["start_ts"], "length_s": c["end_ts"] - c["start_ts"]})
+        return out
+
     def detail(self, cid: int) -> dict | None:
-        c = self.store.query("select * from conversations where id=?", (cid,))
+        c = self.store.query(f"select * from conversations where id=? and {SPOKEN_SQL}", (cid,))
         if not c:
             return None
         d = dict(c[0])
@@ -446,11 +513,9 @@ class Conversations:
         d["continues"] = self._link(c[0]["continues_id"])
         d["continued_by"] = [self._link(r["id"]) for r in self.store.query(
             "select id from conversations where continues_id=? order by start_ts", (cid,))]
-        voices = self.speakers.labels(cid)
+        voices, live = self.speakers.view(cid, d["state"])
         d["speakers"] = sorted(voices.values(), key=lambda v: v["label"])
-        d["transcript"] = [{"id": r["id"], "ts": r["ts"], "text": r["text"], "cluster": r["speaker_cluster"],
-                            "speaker": voices[r["speaker_cluster"]]["label"] if r["speaker_cluster"] in voices else r["speaker"],
-                            "to_agent": spoken_to(r).strip(" ()") or None} for r in self.transcript(cid)]
+        d["transcript"] = [self._line(r, voices, live) for r in self.transcript(cid)]
         d["versions"] = [self._notes(n) for n in self.store.query(
             "select * from conversation_notes where conversation_id=? order by id desc", (cid,))]
         d["actions"] = [dict(r) for r in self.store.query(
@@ -469,7 +534,25 @@ class ConversationLoop(threading.Thread):
         self.c, self.health, self.interval = conversations, health, interval
         self.stop = threading.Event()
 
+    def _assign_often(self):
+        # a tick can spend minutes writing notes; new words still join their conversation within seconds
+        while not self.stop.wait(ASSIGN_EVERY_S):
+            try:
+                self.c.assign()
+            except Exception:
+                log.exception("assigning new words failed")
+
+    def _follow_speakers(self):
+        # on its own thread: telling voices apart takes seconds, and must not hold up new words or notes
+        while not self.stop.wait(self.interval):
+            try:
+                self.c.follow_speakers(time.time())
+            except Exception:
+                log.exception("following speakers failed")
+
     def run(self):
+        threading.Thread(target=self._assign_often, daemon=True, name="conversations-assign").start()
+        threading.Thread(target=self._follow_speakers, daemon=True, name="conversations-speakers").start()
         while not self.stop.is_set():
             try:
                 self.c.tick()

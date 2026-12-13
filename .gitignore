@@ -39,6 +39,8 @@ app/dist/
 *.mobileprovision
 
 # agent scaffolding and editor files
+# (design reviews are written from screenshots of real data)
+app/.slopathon/
 .claude/
 .codegraph/
 .vscode/

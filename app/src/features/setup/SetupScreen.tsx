@@ -50,7 +50,9 @@ function Inner() {
       <Section title="Pair">
         <Button size="l" variant="primary" label="Paste pairing link" onPress={pasteLink} />
         <Txt v="small" tone="muted" style={{ marginTop: space.s }}>Or enter it by hand:</Txt>
+        <Txt v="label" tone="muted">Hub address</Txt>
         <Field value={url} onChangeText={setUrl} placeholder="https://your-mac.tailnet.ts.net:8765" autoCapitalize="none" autoCorrect={false} keyboardType="url" />
+        <Txt v="label" tone="muted">Pairing token</Txt>
         <Field value={token} onChangeText={setToken} placeholder={config ? 'token (leave blank to keep current)' : 'token'} autoCapitalize="none" autoCorrect={false} secureTextEntry />
         <Button label="Save and test" onPress={() => pair(url, token)} />
         {result ? <Txt v="small" tone={result.startsWith('Failed') ? 'bad' : 'text'}>{result}</Txt> : null}

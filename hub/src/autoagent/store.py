@@ -7,6 +7,7 @@ import os
 import sqlite3
 import threading
 import time
+from datetime import date
 from pathlib import Path
 
 from autoagent import room
@@ -14,6 +15,10 @@ from autoagent.models import Detection, Event
 
 DEFAULT_DB = Path.home() / ".autoagent" / "autoagent.db"
 TASK_MIN_CONFIDENCE = 0.6  # detections below this stay in the activity log but don't become tasks
+MERGE_WITHIN_S = 7 * 86400  # an action restated within this long is the same action (see _merge)
+# How specific a kind is: when two sightings of one commitment differ, the more specific kind is kept.
+KIND_RANK = {"todo": 0, "reminder": 1, "waiting_on": 2, "follow_up": 2}
+SPECIFIC = 3  # every other kind (calendar_hold, shopping_list, a kind the AI proposed, ...)
 MAX_ATTEMPTS = 3  # after this many failed classifier runs, an event is given up on (no infinite paid retries)
 
 # Jack's latest "did the AI hear this right?" verdict on a detection `d`, and his note on it.
@@ -100,6 +105,14 @@ create table if not exists tasks (
     resolved_by text                     -- classifier | context_agent | user
 );
 create index if not exists tasks_status on tasks(status, created_at);
+
+-- Later sightings of a commitment that already had an action: they add their words to it (see Store._merge).
+create table if not exists task_mentions (
+    id integer primary key,
+    task_id integer not null references tasks(id),
+    detection_id integer not null unique references detections(id),
+    created_at real not null
+);
 
 create table if not exists topics (
     id integer primary key,
@@ -215,7 +228,7 @@ create table if not exists conversation_speakers (
     embedding text not null,
     voice_id integer references voices(id) on delete set null,
     score real,                            -- similarity to the matched (or nearest) person
-    named_by text,                         -- auto | jack | dictation
+    named_by text,                         -- auto | jack | dictation | call
     primary key (conversation_id, cluster)
 );
 
@@ -230,6 +243,29 @@ create table if not exists cursors (
     updated_at real not null
 );
 """
+
+
+VIA = {"imessage": "iMessage", "slack": "Slack", "gmail": "Email", "mac_typed": "Typed", "manual": "Manual",
+       "mac_mic": "Room", "phone_mic": "Phone", "call_transcript": "Call", "room": "Room", "phone_room": "Room"}
+
+
+def who_via(task: dict) -> tuple[str | None, str, str]:
+    """Who an action came from and through what, for the Actions list: ('Riley', 'iMessage', 'Riley · iMessage').
+    The chat's name is the person in a one-to-one text; failing that, whoever wrote the line."""
+    via = VIA.get(task["source"], task["source"])
+    spoken = task["source"] in ("mac_mic", "phone_mic", "call_transcript", "room", "phone_room")
+    person = None if spoken else (task.get("thread_name") or task.get("source_speaker") or None)
+    if person in ("me", "mic", "unknown"):
+        person = None
+    return person, via, f"{person} · {via}" if person else via
+
+
+def iso_date(v: str | None) -> str | None:
+    """'2026-12-17' as is; anything that isn't a real calendar date is None."""
+    try:
+        return date.fromisoformat(v.strip()).isoformat() if v and len(v.strip()) == 10 else None
+    except ValueError:
+        return None
 
 
 class Store:
@@ -253,7 +289,7 @@ class Store:
         if "dup_of" not in cols:  # set when another microphone already delivered the same words
             self.conn.execute("alter table events add column dup_of integer")
         tcols = {r[1] for r in self.conn.execute("pragma table_info(tasks)")}
-        for col in ("action", "action_summary", "agent_prompt", "rating", "topic_id", "rating_note", "area", "conversation_id"):  # actions: what the AI would do, and Jack's verdict
+        for col in ("action", "action_summary", "agent_prompt", "rating", "topic_id", "rating_note", "area", "conversation_id", "due"):  # actions: what the AI would do, and Jack's verdict
             if tcols and col not in tcols:
                 self.conn.execute(f"alter table tasks add column {col} {'integer' if col.endswith('_id') else 'text'}")
         if tcols and "action" not in tcols:
@@ -436,18 +472,42 @@ class Store:
             )
             if d.action != "none" and d.owner.lower() != "group" and d.confidence >= TASK_MIN_CONFIDENCE:
                 ev = self.conn.execute("select thread_name, speaker from events where id=?", (eid,)).fetchone()
+                if d.same_as is not None and self._merge(d.same_as, d, cur.lastrowid, ev["speaker"], now):
+                    continue
                 self.conn.execute(
                     """insert or ignore into tasks (detection_id, thread_id, thread_name, title, owner, intent_type,
-                       watch, people, created_at, action, action_summary, agent_prompt, area, conversation_id)
-                       values (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                       watch, people, created_at, action, action_summary, agent_prompt, area, conversation_id, due)
+                       values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (cur.lastrowid, thread, ev["thread_name"], d.interpreted_intent, d.owner, d.intent_type,
                      json.dumps(d.watch_keywords[:8]), json.dumps([ev["speaker"]]), now,
-                     d.action, d.action_summary, d.agent_prompt, d.area or None, conversation_id),
+                     d.action, d.action_summary, d.agent_prompt, d.area or None, conversation_id, iso_date(d.due)),
                 )
                 for type_, name in (("action", d.action), ("area", d.area)):
                     if name:
                         self.conn.execute("""insert or ignore into catalog(type, name, status, created_at)
                                              values(?,?,'proposed',?)""", (type_, name, now))
+
+    def _merge(self, task_id: int, d, detection_id: int, speaker: str, now: float) -> bool:
+        """One commitment, one action: when the AI says this restates an open action from the last 7 days (same
+        area), the new words are added to that action instead of making a second. The more specific kind wins and
+        brings its owner and wording with it. False when the target doesn't qualify (then it is a new action).
+        Call inside a transaction."""
+        t = self.conn.execute("select * from tasks where id=? and status='open' and created_at>=?",
+                              (task_id, now - MERGE_WITHIN_S)).fetchone()
+        if t is None or (t["area"] and d.area and t["area"] != d.area):
+            return False
+        rank = lambda k: KIND_RANK.get(k, SPECIFIC)  # noqa: E731
+        if rank(d.action) > rank(t["action"]):
+            self.conn.execute("""update tasks set action=?, action_summary=?, agent_prompt=?, owner=?, title=?, intent_type=?
+                                 where id=?""", (d.action, d.action_summary, d.agent_prompt, d.owner, d.interpreted_intent,
+                                                 d.intent_type, task_id))
+        people = list(dict.fromkeys([*json.loads(t["people"]), speaker]))
+        watch = list(dict.fromkeys([*json.loads(t["watch"]), *d.watch_keywords]))[:8]
+        self.conn.execute("update tasks set people=?, watch=?, due=coalesce(due, ?), area=coalesce(area, ?) where id=?",
+                          (json.dumps(people), json.dumps(watch), iso_date(d.due), d.area or None, task_id))
+        self.conn.execute("insert into task_mentions(task_id, detection_id, created_at) values(?,?,?)",
+                          (task_id, detection_id, now))
+        return True
 
     def add_conversation_actions(self, conversation_id: int, thread: str, model: str,
                                  detections: list, now: float) -> int:
@@ -465,7 +525,7 @@ class Store:
             rows = self.conn.execute(
                 f"""select d.*, e.text as event_text, e.speaker, e.thread_name, e.source, e.ts as event_ts, {LATEST_LABEL}
                    from detections d join events e on e.id=d.event_id
-                   where d.confidence >= ? {"and not exists (select 1 from tasks t where t.detection_id=d.id)" if untasked else ""}
+                   where d.confidence >= ? {"and not exists (select 1 from tasks t where t.detection_id=d.id) and not exists (select 1 from task_mentions m where m.detection_id=d.id)" if untasked else ""}
                    order by d.id desc limit ?""",
                 (min_conf, limit),
             ).fetchall()
@@ -641,23 +701,42 @@ class Store:
                 (status, at or time.time(), event_id, evidence, outcome, by, task_id))
             return cur.rowcount == 1
 
-    def list_tasks(self, status: str | None = None, limit: int = 200) -> list[dict]:
+    def list_tasks(self, status: str | None = None, limit: int = 200, where: str = "", args: tuple = (),
+                   order: str = "coalesce(t.resolved_at, t.created_at) desc") -> list[dict]:
+        """Actions, each with `quotes`: the words that made it, first sighting first (later ones were merged in)."""
         sql = f"""select t.*, e.text as source_text, e.speaker as source_speaker, e.source as source, e.ts as source_ts,
+                        e.id as event_id,
                         re.text as resolved_text, d.data as det_data, {LATEST_LABEL}
                  from tasks t join detections d on d.id=t.detection_id join events e on e.id=d.event_id
-                 left join events re on re.id=t.resolved_event_id"""
-        args: list = []
+                 left join events re on re.id=t.resolved_event_id where 1=1"""
+        params: list = []
         if status:
-            sql += " where t.status=?"
-            args.append(status)
-        sql += " order by coalesce(t.resolved_at, t.created_at) desc limit ?"
-        args.append(limit)
+            sql += " and t.status=?"
+            params.append(status)
+        if where:
+            sql += f" and ({where})"
+            params += list(args)
+        sql += f" order by {order} limit ?"
+        params.append(limit)
         out = []
-        for r in self.query(sql, args):
+        for r in self.query(sql, params):
             item = dict(r)
             item["watch"], item["people"] = json.loads(item["watch"]), json.loads(item["people"])
             item["det_data"] = json.loads(item["det_data"])
+            item["person"], item["via"], item["from_label"] = who_via(item)
+            item["quotes"] = [{"detection_id": item["detection_id"], "quote": item["det_data"].get("quote") or item["source_text"],
+                               "speaker": item["source_speaker"], "source": item["source"], "ts": item["source_ts"],
+                               "thread_name": item["thread_name"]}]
             out.append(item)
+        by_id = {i["id"]: i for i in out}
+        if by_id:
+            for m in self.query(
+                    f"""select m.task_id, m.detection_id, d.data, e.speaker, e.source, e.ts, e.text, e.thread_name from task_mentions m
+                        join detections d on d.id=m.detection_id join events e on e.id=d.event_id
+                        where m.task_id in ({",".join("?" * len(by_id))}) order by e.ts, m.id""", list(by_id)):
+                by_id[m["task_id"]]["quotes"].append({
+                    "detection_id": m["detection_id"], "quote": json.loads(m["data"]).get("quote") or m["text"],
+                    "speaker": m["speaker"], "source": m["source"], "ts": m["ts"], "thread_name": m["thread_name"]})
         return out
 
     # ---- devices -------------------------------------------------------

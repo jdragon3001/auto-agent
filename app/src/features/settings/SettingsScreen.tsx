@@ -6,6 +6,7 @@ import { kindName, stamp } from '../../data/format';
 import type { CatalogEntry } from '../../data/types';
 import { Avatar, Badge, Button, Card, Empty, Field, HStack, PageHeader, Row, Screen, Section, Segmented, Txt, VStack, space, useTheme } from '../../ui';
 import { ErrorLine, HubGate } from '../common/HubGate';
+import { ContextSections, ReminderSwitch } from './ContextSections';
 
 export function SettingsScreen() {
   return <HubGate><Inner /></HubGate>;
@@ -26,6 +27,8 @@ function Inner() {
         <Segmented a11yLabel="Appearance" value={t.appearance} onChange={t.setAppearance}
           items={[{ key: 'system', label: 'Match system' }, { key: 'light', label: 'Light' }, { key: 'dark', label: 'Dark' }]} />
       </Section>
+      <ReminderSwitch />
+      <ContextSections />
       {data ? (
         <>
           <Catalog entries={data.catalog} onChange={reload} />

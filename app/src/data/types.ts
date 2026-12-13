@@ -9,6 +9,7 @@ export type Stats = {
 export type DetData = {
   intent_type: string; owner: string; quote: string; interpreted_intent: string; action: string; area?: string;
   action_summary?: string; tools_needed: string[]; agent_prompt: string; urgency: string; confidence: number;
+  horizon?: 'short_term' | 'mid_term' | 'long_term' | null; effort?: 'low' | 'medium' | 'high' | null;
 };
 export type Verdict = 'correct' | 'partly' | 'wrong';
 export type Rating = 'want' | 'dont_want' | null;
@@ -19,7 +20,14 @@ export type Task = {
   action: string | null; action_summary: string | null; agent_prompt: string | null; rating: Rating; rating_note: string | null;
   area: string | null; conversation_id: number | null; source_text: string; source_speaker: string; source: string;
   det_data: DetData; verdict: Verdict | null; label_note: string | null;
+  person?: string | null; via?: string | null; from_label?: string | null; event_id?: number | null; thread_id?: string | null;
+  due: string | null; quotes: Quote[];
 };
+/** One sighting of a commitment; a merged duplicate adds more after the first. */
+export type Quote = { detection_id: number; quote: string; speaker: string; source: string; ts: number; thread_name: string | null };
+export type Due = { today: string; overdue: Task[]; due_today: Task[] };
+export type Ideas = { projects: { area: string; soon: Task[]; future: Task[] }[]; new_products: Task[]; counts: { total: number; soon: number; future: number; new_products: number } };
+export type AgentContext = { about: string; areas: Record<string, string>; caps: { about: number; area: number } };
 
 export type Detection = {
   id: number; event_ts: number; source: string; thread_name: string | null; speaker: string; event_text: string;
@@ -53,7 +61,7 @@ export type ConversationRow = {
   id: number; stream: string; start_ts: number; end_ts: number; state: ConvState; stale: number; error: string | null; title: string | null;
   words: number; dictated_words: number; dictated_to: string[]; label: string; closes_at: number | null; notes: Notes | null; continues: ConvLink | null; n_actions: number;
 };
-export type Speaker = { cluster: string; name: string | null; label: string; seconds: number; score: number | null; named_by: string | null; clip: boolean };
+export type Speaker = { cluster: string; name: string | null; label: string; seconds: number; score: number | null; named_by: string | null; clip: boolean; live?: boolean };
 export type Line = { id: number; ts: number; text: string; cluster: string | null; speaker: string; to_agent: string | null };
 export type Conversation = ConversationRow & {
   speakers_error: string | null; continued_by: ConvLink[]; speakers: Speaker[]; transcript: Line[]; versions: Notes[];
@@ -65,3 +73,10 @@ export type FeedEvent = { id: number; source: string; thread_name: string | null
 export type Prompt = { body: string; id: number | null; default: string; versions: { id: number; body: string; note: string; created_at: number }[] };
 export type Voice = { id: number; name: string; is_me: number; prints: number; seconds: number };
 export type Settings = Record<string, string>;
+
+export type LiveItem = { id: number; stream: string; state: 'live' | 'notes'; title: string | null; started: number; length_s: number };
+export type LineBatch = { state: ConvState; last_id: number; lines: Line[] };
+export type TaskContext = {
+  thread_id: string; thread_name: string | null; highlight_id: number | null;
+  messages: { id: number; speaker: string; text: string; ts: number; source: string }[];
+};

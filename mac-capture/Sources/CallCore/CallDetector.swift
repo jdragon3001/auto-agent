@@ -29,7 +29,9 @@ public struct CallDetector {
         "com.apple.assistant*", "com.apple.siri*", "com.apple.speechrecognitioncore*",
         "com.apple.dictation*", "com.apple.DictationIM",
         "com.apple.replayd",            // ScreenCaptureKit's own mic capture (our recording) — not a call
-        "aa-calls", "aa-listen", "com.jdragon3001.autoagent",
+        "aa-calls", "aa-listen", "com.jdragon3001.autoagent*",
+        "com.p5sys.jump*",              // Jump Desktop holds the mic for as long as a remote session is open
+        "com.apple.VoiceMemos",         // a recording of the room, with nobody on the other end
     ]
 
     /// `pattern` is an exact id, or a prefix ending in `*`; case-insensitive.

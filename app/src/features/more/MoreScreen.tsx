@@ -1,12 +1,14 @@
-import { router } from 'expo-router';
+import { Redirect, router } from 'expo-router';
 import { Platform } from 'react-native';
 
 import { useHub } from '../../lib/HubContext';
-import { Card, HStack, Icon, IconName, PageHeader, Row, Screen, Txt } from '../../ui';
+import { Card, HStack, Icon, IconName, PageHeader, Row, Screen, Txt, useSidebar } from '../../ui';
 
 /** On a phone: the places that don't fit in the tab bar. */
 export function MoreScreen() {
   const { config } = useHub();
+  const wide = useSidebar();
+  if (wide) return <Redirect href="/system" />;
   const items: { href: string; label: string; icon: IconName; detail?: string }[] = [
     { href: '/system', label: 'System', icon: 'activity' },
     { href: '/settings', label: 'Settings', icon: 'settings' },

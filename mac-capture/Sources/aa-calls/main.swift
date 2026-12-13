@@ -3,7 +3,8 @@
 // Watches which apps are using the microphone (Zoom, FaceTime, Meet, Slack, iPhone calls taken on
 // the Mac...). When a call starts it captures both sides with ScreenCaptureKit: the system audio
 // (the other people) and the microphone (you), transcribes each on-device, and posts the text to
-// the autoagent hub as a call transcript. Audio is never stored or uploaded.
+// the autoagent hub as a call transcript. Each side's audio is kept on this Mac until the hub has told
+// the voices apart, then deleted; it is never uploaded.
 //
 // It also keeps the Mac's built-in microphone transcribing all the time ("room" audio, merged on the
 // hub with the iPhone's microphone so overlapping speech is classified once). When the paired iPhone
@@ -17,6 +18,7 @@
 // Hub: AUTOAGENT_URL (default http://127.0.0.1:8765), token in ~/.autoagent/token.
 // Needs Screen & System Audio Recording and Microphone permission (prompted on first use).
 
+import AppKit
 @preconcurrency import AVFoundation
 import CallCore
 import CoreAudio
@@ -25,6 +27,8 @@ import Foundation
 import TranscriptionKit
 
 setvbuf(stdout, nil, _IOLBF, 0)
+// Runs from inside AutoAgent.app, so macOS would give it a second AutoAgent icon in the Dock.
+NSApplication.shared.setActivationPolicy(.accessory)
 let args = CommandLine.arguments
 let home = FileManager.default.homeDirectoryForCurrentUser
 let hubURL = ProcessInfo.processInfo.environment["AUTOAGENT_URL"] ?? "http://127.0.0.1:8765"
@@ -119,6 +123,18 @@ func pcmBuffer(_ sb: CMSampleBuffer) -> AVAudioPCMBuffer? {
     return st == noErr ? buf : nil
 }
 
+/// When a captured buffer's first sample was recorded, on the wall clock.
+func captureDate(_ sb: CMSampleBuffer) -> Date {
+    let ago = CMTimeSubtract(CMClockGetTime(CMClockGetHostTimeClock()), sb.presentationTimeStamp).seconds
+    // not on the host clock: it arrived just now, so it began its own length ago
+    guard ago.isFinite, (0...30).contains(ago) else { return Date(timeIntervalSinceNow: -sb.duration.seconds) }
+    return Date(timeIntervalSinceNow: -ago)
+}
+
+/// Each side of a call, kept briefly so the hub can tell its speakers apart (see RollingAudio).
+let callAudio = (me: RollingAudio(dir: home.appendingPathComponent(".autoagent/audio/call_me")),
+                 others: RollingAudio(dir: home.appendingPathComponent(".autoagent/audio/call_others")))
+
 final class CallRecorder: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
     let threadID: String
     let threadName: String
@@ -140,7 +156,9 @@ final class CallRecorder: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked
             outbox.add(.init(source: "call_transcript",
                              external_id: "\(tid)-\(speaker)-\(Int(seg.startedAt.timeIntervalSince1970 * 1000))",
                              thread_id: tid, thread_name: tname, speaker: speaker,
-                             text: seg.text, ts: seg.startedAt.timeIntervalSince1970))
+                             text: seg.text, ts: seg.startedAt.timeIntervalSince1970,
+                             meta: ["end": String(format: "%.3f", seg.endedAt.timeIntervalSince1970),
+                                    "audio": "call_\(speaker)"]))
             log("\(speaker): \(seg.text)")
         }
         others = LiveTranscriber(onSegment: { seg in
@@ -181,15 +199,18 @@ final class CallRecorder: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked
     func stop() async {
         try? await stream?.stopCapture()
         stream = nil
+        callAudio.me.close()
+        callAudio.others.close()
         await others.stop()
         await me.stop()
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sb: CMSampleBuffer, of type: SCStreamOutputType) {
         guard sb.isValid, let buf = pcmBuffer(sb) else { return }
+        let at = captureDate(sb)
         switch type {
-        case .audio: others.append(buf)
-        case .microphone: me.append(buf)
+        case .audio: others.append(buf, capturedAt: at); callAudio.others.append(buf, capturedAt: at)
+        case .microphone: me.append(buf, capturedAt: at); callAudio.me.append(buf, capturedAt: at)
         default: break
         }
     }
@@ -410,7 +431,7 @@ while true {
             log("room mic failed to start: \(error)")
         }
     }
-    if tick % 300 == 0 { roomAudio.prune() }
+    if tick % 300 == 0 { for a in [roomAudio, callAudio.me, callAudio.others] { a.prune() } }
     tick += 1
     try await Task.sleep(for: .seconds(1))
 }

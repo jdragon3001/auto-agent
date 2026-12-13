@@ -5,7 +5,7 @@ import { AppState } from 'react-native';
 import { HubConfig } from '../lib/config';
 import { useHub } from '../lib/HubContext';
 import type {
-  Brief, CatalogEntry, Conversation, ConversationRow, Detection, FeedEvent, Prompt, Rating, Settings, Stats, Task, Topic, Verdict, Voice,
+  AgentContext, Brief, CatalogEntry, Conversation, ConversationRow, Detection, Due, FeedEvent, Ideas, LineBatch, LiveItem, Prompt, Rating, Settings, Stats, Task, TaskContext, Topic, Verdict, Voice,
 } from './types';
 
 async function call<T>(cfg: HubConfig, path: string, init?: { method?: string; body?: unknown }, timeoutMs = 15000): Promise<T> {
@@ -42,8 +42,11 @@ export function makeApi(cfg: HubConfig) {
     health: () => get<{ ok: boolean }>('/api/health', 6000),
     stats: () => get<Stats>('/api/stats'),
     events: (limit = 200) => get<FeedEvent[]>(`/api/events?limit=${limit}`),
-    conversations: (limit = 100) => get<ConversationRow[]>(`/api/conversations?limit=${limit}`),
+    conversations: (limit = 100, medium: 'all' | 'spoken' | 'text' = 'all') => get<ConversationRow[]>(`/api/conversations?limit=${limit}&medium=${medium}`),
     conversation: (id: number) => get<Conversation>(`/api/conversations/${id}`),
+    live: () => get<{ live: LiveItem[] }>('/api/conversations/live', 6000),
+    lines: (id: number, after: number) => get<LineBatch>(`/api/conversations/${id}/lines?after=${after}`, 8000),
+    taskContext: (id: number) => get<TaskContext>(`/api/tasks/${id}/context?before=10&after=10`),
     rewrite: (id: number) => post(`/api/conversations/${id}/rewrite`),
     nameSpeaker: (id: number, cluster: string, body: { name?: string | null; me?: boolean }) => post(`/api/conversations/${id}/speakers/${cluster}`, body),
     clip: async (id: number, cluster: string) => {
@@ -52,8 +55,14 @@ export function makeApi(cfg: HubConfig) {
       return r.blob();
     },
     grade: (notesId: number, verdict: 'good' | 'bad' | null, note: string) => post('/api/grades', { subject: 'notes', subject_id: notesId, verdict, note }),
-    tasks: (status: 'open' | 'done' | 'dismissed') => get<Task[]>(`/api/tasks?status=${status}&limit=300`),
+    tasks: (status: 'open' | 'done' | 'dismissed') => get<Task[]>(`/api/tasks?status=${status}&limit=1000`),
     setTask: (id: number, status: 'open' | 'done' | 'dismissed') => post(`/api/tasks/${id}`, { status }),
+    setDue: (id: number, due: string | null) => post(`/api/tasks/${id}`, { due }),
+    due: (today: string) => get<Due>(`/api/tasks/due?today=${today}`),
+    upcoming: (today: string, days = 60) => get<Task[]>(`/api/tasks/upcoming?today=${today}&days=${days}`),
+    ideas: () => get<Ideas>('/api/actions/ideas?status=open'),
+    context: () => get<AgentContext>('/api/context'),
+    saveContext: (body: { about?: string; areas?: Record<string, string> }) => post<{ ok: boolean }>('/api/context', body),
     rate: (id: number, rating: Rating, note: string) => post(`/api/tasks/${id}/rate`, { rating, note }),
     detections: (minConf: number) => get<Detection[]>(`/api/detections?limit=300&min_conf=${minConf}&untasked=true`),
     label: (detId: number, verdict: Verdict, note: string | null) => post<{ id: number }>(`/api/detections/${detId}/label`, { verdict, note }),

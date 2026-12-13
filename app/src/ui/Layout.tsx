@@ -1,18 +1,26 @@
-import { ReactNode } from 'react';
-import { Platform, RefreshControl, ScrollView, StyleProp, useWindowDimensions, View, ViewStyle } from 'react-native';
+import { ComponentRef, ReactNode, Ref } from 'react';
+import { Platform, RefreshControl, ScrollView, ScrollViewProps, StyleProp, useWindowDimensions, View, ViewStyle } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { Button } from './Button';
+import { HStack } from './Surface';
 import { Txt } from './Text';
 import { space, useTheme } from './theme';
 
-/** Wide screens get the sidebar and side-by-side list and detail. */
+/** List beside detail: from a tablet-width window up. A phone shows one at a time. */
+export const SPLIT_AT = 700;
 export function useWide() {
+  return useWindowDimensions().width >= SPLIT_AT;
+}
+
+/** The sidebar replaces the tab bar on a desktop-width window. */
+export function useSidebar() {
   return useWindowDimensions().width >= 900;
 }
 
 /** A scrolling page with the app's background, padding and reading width. */
-export function Screen({ children, maxWidth = 820, refreshing, onRefresh, pad = true, style }: {
+export function Screen({ children, maxWidth = 820, refreshing, onRefresh, pad = true, style, scrollRef, scrollProps }: {
+  scrollRef?: Ref<ComponentRef<typeof ScrollView>>; scrollProps?: ScrollViewProps;
   children: ReactNode; maxWidth?: number; refreshing?: boolean; onRefresh?: () => void; pad?: boolean; style?: StyleProp<ViewStyle>;
 }) {
   const t = useTheme();
@@ -20,6 +28,8 @@ export function Screen({ children, maxWidth = 820, refreshing, onRefresh, pad = 
   const wide = useWide();
   return (
     <ScrollView
+      ref={scrollRef}
+      {...scrollProps}
       style={[{ flex: 1, backgroundColor: t.bg }, style]}
       contentContainerStyle={{ paddingTop: Platform.OS === 'web' ? 0 : top, paddingBottom: 48 }}
       keyboardShouldPersistTaps="handled"
@@ -34,11 +44,10 @@ export function Screen({ children, maxWidth = 820, refreshing, onRefresh, pad = 
 
 /** The page's title: large on a phone, compact on a wide screen. */
 export function PageHeader({ title, subtitle, right }: { title: string; subtitle?: string; right?: ReactNode }) {
-  const wide = useWide();
   return (
     <View style={{ marginBottom: subtitle ? space.xl : space.l }}>
       <View style={{ flexDirection: 'row', alignItems: 'center', gap: space.m }}>
-        <Txt v={wide ? 'title' : 'display'} accessibilityRole="header" style={{ flex: 1 }}>{title}</Txt>
+        <Txt v="title" accessibilityRole="header" style={{ flex: 1 }}>{title}</Txt>
         {right}
       </View>
       {subtitle ? <Txt v="small" tone="muted" style={{ marginTop: 4 }}>{subtitle}</Txt> : null}
@@ -56,11 +65,31 @@ export function BackButton({ label, onPress }: { label: string; onPress: () => v
 export function Split({ list, detail, showDetail }: { list: ReactNode; detail: ReactNode; showDetail: boolean }) {
   const t = useTheme();
   const wide = useWide();
-  if (!wide) return <View style={{ flex: 1, backgroundColor: t.bg }}>{showDetail ? detail : list}</View>;
+  const listWidth = useSidebar() ? 380 : 320;
+  if (!wide) return <View style={{ flex: 1, backgroundColor: t.bg }}><View style={{ flex: 1, width: '100%', maxWidth: 760, alignSelf: 'center' }}>{showDetail ? detail : list}</View></View>;
   return (
     <View style={{ flex: 1, flexDirection: 'row', backgroundColor: t.bg }}>
-      <View style={{ width: 368, borderRightWidth: 1, borderRightColor: t.line }}>{list}</View>
+      <View style={{ width: listWidth, borderRightWidth: 1, borderRightColor: t.line }}>{list}</View>
       <View style={{ flex: 1, minWidth: 0 }}>{detail}</View>
+    </View>
+  );
+}
+
+/** The top of an open item: back link (phone), title, one line of facts, controls on the right, tags below. A long title steps down in size instead of filling the screen. */
+export function DetailHeader({ back, title, meta, right, children }: { back?: ReactNode; title: string; meta?: string; right?: ReactNode; children?: ReactNode }) {
+  const wide = useWide();
+  return (
+    <View style={{ paddingHorizontal: wide ? 28 : 16, paddingTop: wide ? 22 : 8, paddingBottom: 14, gap: space.m, minWidth: 0 }}>
+      {back}
+      <HStack wrap align="flex-start" gap={space.l}>
+        <View style={{ flexGrow: 1, flexBasis: 200, minWidth: 0 }}>
+          <Txt v={title.length > 90 ? 'heading' : 'title'} accessibilityRole="header" style={title.length > 90 ? { fontSize: 15, lineHeight: 22, fontWeight: '600' } : undefined}>{title}</Txt>
+          {meta ? <Txt v="small" tone="muted" num style={{ marginTop: 4 }}>{meta}</Txt> : null}
+        </View>
+        {wide ? right : null}
+      </HStack>
+      {children}
+      {wide ? null : right}
     </View>
   );
 }

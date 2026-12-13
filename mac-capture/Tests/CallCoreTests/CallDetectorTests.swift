@@ -31,6 +31,18 @@ func at(_ s: Double) -> Date { t0.addingTimeInterval(s) }
     #expect(!d.inCall)
 }
 
+@Test func appsThatHoldTheMicWithNobodyOnTheOtherEndAreNotCalls() {
+    for app in ["com.p5sys.jump.connect", "com.p5sys.jump.mac.viewer", "com.apple.VoiceMemos", "com.jdragon3001.autoagent.mac"] {
+        var d = CallDetector(startAfter: 1, endAfter: 5)
+        for s in 0..<10 { #expect(d.sample([app], at: at(Double(s))) == nil) }
+        // a real call while one of them is running still counts
+        _ = d.sample([app, "com.apple.FaceTime"], at: at(11))
+        #expect(d.sample([app, "com.apple.FaceTime"], at: at(12)) == .started(apps: ["com.apple.FaceTime"]))
+        #expect(d.sample([app], at: at(13)) == nil)
+        #expect(d.sample([app], at: at(19)) == .ended)
+    }
+}
+
 @Test func appNames() {
     #expect(callAppName(["us.zoom.xos"]) == "Zoom")
     #expect(callAppName(["com.apple.FaceTime", "us.zoom.xos"]) == "FaceTime, Zoom")

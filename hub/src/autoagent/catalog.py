@@ -26,20 +26,25 @@ SEED_ACTIONS = {
     "shopping_list": "Something to buy or restock.",
     "gift_idea": "An idea for a present for someone.",
     "waiting_on": "Someone else owes Jack something; track it and nudge if it doesn't come.",
+    "follow_up": "Someone (Jack or another person) said they'll start or do something later; check back on its due date. "
+                 "Not waiting_on, which is a thing someone owes Jack.",
     "draft_message": "Draft a text, email or post for Jack to send.",
+    "idea": "An idea for something to build, add or try in one of Jack's products, or for a new product.",
 }
 PERSONAL = ("Personal", "Jack's own life: family, friends, home, health, money, errands, gifts.")
+NEW_PRODUCT = ("New product", "Ideas for a product or app that doesn't exist yet.")
 DESCRIPTION_CHARS = 400
 
 
 def seed(store: Store) -> None:
-    """Fill the catalog the first time: the starting action kinds, Personal, and every registered project."""
-    if store.query("select 1 from catalog limit 1"):
-        return
+    """Make sure the built-in action kinds, Personal and New product exist (a kind added in a later version reaches an
+    existing catalog; one Jack turned down stays turned down). The first time, add every registered project too."""
     now = time.time()
+    first = not store.query("select 1 from catalog limit 1")
     rows = [(ACTION, n, d, "approved", now) for n, d in SEED_ACTIONS.items()]
-    rows.append((AREA, *PERSONAL, "approved", now))
-    rows += [(AREA, p.name, p.description[:DESCRIPTION_CHARS], "approved", now) for p in P.load()]
+    rows += [(AREA, *PERSONAL, "approved", now), (AREA, *NEW_PRODUCT, "approved", now)]
+    if first:
+        rows += [(AREA, p.name, p.description[:DESCRIPTION_CHARS], "approved", now) for p in P.load()]
     with store._lock, store.conn:
         store.conn.executemany("insert or ignore into catalog(type, name, description, status, created_at) values(?,?,?,?,?)", rows)
 
@@ -66,6 +71,30 @@ def decide(store: Store, type_: str, name: str, status: str, description: str | 
                   (type_, name, (description or "")[:DESCRIPTION_CHARS], status, time.time(), description))
 
 
+# --- what Jack tells the AI about himself and each area (stored in settings; refresh_areas never touches it) ---
+
+ABOUT_CAP, AREA_CAP = 2000, 1000
+_CTX = "context."
+
+
+def get_context(store: Store, scope: str) -> str:
+    """scope: 'about' for the general context, else an area name."""
+    return store.setting(_CTX + ("about" if scope == "about" else "area." + scope), "").strip()
+
+
+def set_context(store: Store, scope: str, text: str) -> None:
+    store.set_setting(_CTX + ("about" if scope == "about" else "area." + scope), text.strip())
+
+
+def context_text(store: Store) -> str:
+    """The general context and every area's, for prompts that don't list the areas themselves (MCP). '' when none."""
+    about = get_context(store, "about")
+    out = [f"ABOUT JACK:\n{about[:ABOUT_CAP]}"] if about else []
+    per = [f"- {r['name']}: {get_context(store, r['name'])[:AREA_CAP]}" for r in entries(store, AREA)
+           if r["status"] != "rejected" and get_context(store, r["name"])]
+    return "\n\n".join(out + (["CONTEXT PER AREA:\n" + "\n".join(per)] if per else []))
+
+
 def prompt_block(store: Store) -> str:
     """What the AI is told about the catalog, ahead of the text it reads."""
     seed(store)
@@ -78,7 +107,12 @@ def prompt_block(store: Store) -> str:
     if maybe := pick(ACTION, "proposed"):
         out.append("Proposed, not yet reviewed (usable): " + ", ".join(r["name"] for r in maybe))
     out.append("\nAREAS of Jack's life (set area to the one this belongs to):")
-    out += [f"- {r['name']}: {r['description']}" for r in pick(AREA, "approved") + pick(AREA, "proposed")]
+    for r in pick(AREA, "approved") + pick(AREA, "proposed"):
+        out.append(f"- {r['name']}: {r['description']}")
+        if ctx := get_context(store, r["name"]):
+            out.append("  What Jack says about it: " + " ".join(ctx[:AREA_CAP].split()))
+    if about := get_context(store, "about"):
+        out.insert(0, f"ABOUT JACK (background he gave you, to read everything below in light of):\n{about[:ABOUT_CAP]}\n")
     return "\n".join(out)
 
 

@@ -25,7 +25,7 @@ export function Row({ children, onPress, selected, dim, last, style, a11yLabel, 
   if (!onPress) return <View style={[base, style]}>{children}</View>;
   return (
     <Pressable testID={testID} onPress={onPress} accessibilityRole="button" accessibilityLabel={a11yLabel} accessibilityState={{ selected: !!selected }}
-      style={(s) => [base, { backgroundColor: selected ? t.accBg : (s as { hovered?: boolean }).hovered || s.pressed ? t.hover : 'transparent' }, style]}>
+      style={(s) => [base, { backgroundColor: selected ? t.sel : (s as { hovered?: boolean }).hovered || s.pressed ? t.hover : 'transparent' }, style]}>
       {children}
     </Pressable>
   );

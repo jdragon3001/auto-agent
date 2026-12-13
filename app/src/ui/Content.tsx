@@ -15,11 +15,15 @@ export function Avatar({ text, tone = 'acc', size = 26 }: { text: string; tone?:
   );
 }
 
+/** Straight quotes become curly ones, the way a typeset page has them. */
+export const curl = (s: string) =>
+  s.replace(/(^|[\s([{\u2014])"/g, '$1\u201c').replace(/"/g, '\u201d').replace(/(^|[\s([{\u2014])'/g, '$1\u2018').replace(/'/g, '\u2019');
+
 /** Notes are model output in a little markdown: headings, bullets and **bold**, drawn as text only. */
 export function Markdown({ text }: { text: string }) {
   const blocks: ReactNode[] = [];
   let bullets: string[] = [];
-  const inline = (s: string) => s.split('**').map((part, i) => (i % 2 ? <Txt key={i} weight="600">{part}</Txt> : part));
+  const inline = (s: string) => curl(s).split('**').map((part, i) => (i % 2 ? <Txt key={i} weight="600">{part}</Txt> : part));
   const flush = () => {
     if (!bullets.length) return;
     const items = bullets;
@@ -46,7 +50,7 @@ export function Markdown({ text }: { text: string }) {
 }
 
 /** Horizontal bars for a count per name, longest first. */
-export function Bars({ data, max = 8 }: { data: Record<string, number>; max?: number }) {
+export function Bars({ data, max = 8, label = (k) => k }: { data: Record<string, number>; max?: number; label?: (key: string) => string }) {
   const t = useTheme();
   const rows = Object.entries(data || {}).sort((a, b) => b[1] - a[1]).slice(0, max);
   const top = Math.max(1, ...rows.map((r) => r[1]));
@@ -55,9 +59,9 @@ export function Bars({ data, max = 8 }: { data: Record<string, number>; max?: nu
     <View style={{ gap: 7 }}>
       {rows.map(([k, v]) => (
         <View key={k} style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
-          <Txt v="label" weight="400" tone="muted" numberOfLines={1} style={{ width: 110 }}>{k.replaceAll('_', ' ')}</Txt>
+          <Txt v="label" weight="400" tone="muted" numberOfLines={1} style={{ width: 120 }}>{label(k)}</Txt>
           <View style={{ flex: 1, height: 6, borderRadius: 3, backgroundColor: t.sunk }}>
-            <View style={{ width: `${Math.max(2, (100 * v) / top)}%`, height: 6, borderRadius: 3, backgroundColor: t.acc }} />
+            <View style={{ width: `${Math.max(2, (100 * v) / top)}%`, height: 6, borderRadius: 3, backgroundColor: t.muted }} />
           </View>
           <Txt v="label" weight="400" num style={{ width: 44, textAlign: 'right' }}>{v.toLocaleString()}</Txt>
         </View>

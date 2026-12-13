@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { Modal, View } from 'react-native';
 
-import { Button, Card, HStack, Txt, space } from '../ui';
+import { Button, Card, HStack, Txt, space, useTheme } from '../ui';
 import { useHub } from './HubContext';
 import { verifyAndSave } from './pair';
 import { setPendingPairing, usePendingPairing } from './pendingPairing';
@@ -11,6 +11,7 @@ const host = (u: string) => u.replace(/^https?:\/\//, '').split('/')[0];
 /** A pairing link never takes effect without the user confirming the hub it points to. */
 export function PairConfirm() {
   const pending = usePendingPairing();
+  const t = useTheme();
   const { config, update } = useHub();
   const [result, setResult] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -37,7 +38,7 @@ export function PairConfirm() {
 
   return (
     <Modal transparent animationType="fade" visible onRequestClose={close}>
-      <View style={{ flex: 1, backgroundColor: 'rgba(0,0,0,0.45)', justifyContent: 'center', padding: space.xl }}>
+      <View style={{ flex: 1, backgroundColor: t.scrim, justifyContent: 'center', padding: space.xl }}>
         <Card style={{ gap: space.m, padding: space.xl }}>
           <Txt v="title">Pair with this hub?</Txt>
           <Txt weight="600">{host(pending.url)}</Txt>

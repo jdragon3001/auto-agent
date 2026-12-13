@@ -1,4 +1,4 @@
-import { ActivityIndicator, Platform, Pressable, StyleProp, ViewStyle } from 'react-native';
+import { ActivityIndicator, Platform, Pressable, StyleProp, useWindowDimensions, ViewStyle } from 'react-native';
 
 import { Icon, IconName } from './Icon';
 import { Tone, Txt } from './Text';
@@ -21,11 +21,17 @@ type Props = {
 };
 
 const native = Platform.OS !== 'web';
-const heights = { s: native ? 36 : 26, m: native ? 44 : 32, l: 50 };
+/** Pointer-sized on a wide window; finger-sized on a phone or a narrow one. */
+export const useTouch = () => {
+  const narrow = useWindowDimensions().width < 900;
+  return native || narrow;
+};
+const heights = (touch: boolean) => (touch ? { s: 36, m: 44, l: 50 } : { s: 26, m: 32, l: 50 });
 
 /** Every button in the app. One filled primary per view; the rest are secondary or quiet. */
 export function Button({ label, icon, onPress, variant = 'secondary', size = 'm', disabled, busy, a11yLabel, style, grow, testID }: Props) {
   const t = useTheme();
+  const h = heights(useTouch());
   const look = {
     primary: { bg: t.acc, border: t.acc, fg: 'onAcc' as Tone },
     secondary: { bg: t.panel, border: t.line, fg: 'text' as Tone },
@@ -46,7 +52,7 @@ export function Button({ label, icon, onPress, variant = 'secondary', size = 'm'
         const hovered = (s as { hovered?: boolean }).hovered;
         return [
           {
-            minHeight: heights[size], paddingHorizontal: label ? (size === 's' ? 9 : 12) : 0, minWidth: heights[size],
+            minHeight: h[size], paddingHorizontal: label ? (size === 's' ? 9 : 12) : 0, minWidth: h[size],
             borderRadius: size === 'l' ? radius.l : 7, borderWidth: 1, borderColor: look.border,
             backgroundColor: hovered && (variant === 'secondary' || variant === 'quiet') ? t.hover : look.bg,
             flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6,

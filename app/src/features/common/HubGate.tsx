@@ -16,7 +16,7 @@ export function HubGate({ children }: { children: ReactNode }) {
       <Card style={{ maxWidth: 420, gap: space.m }}>
         <Txt v="heading">Not connected to your hub</Txt>
         {Platform.OS === 'web' ? (
-          <Txt v="small" tone="muted">Open the dashboard link that `autoagent serve` printed. It carries the key this page needs.</Txt>
+          <Txt v="small" tone="muted">Open the dashboard link that autoagent serve printed. It carries the key this page needs.</Txt>
         ) : (
           <>
             <Txt v="small" tone="muted">Pair this iPhone with the hub on your Mac to see conversations and actions.</Txt>

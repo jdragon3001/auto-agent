@@ -36,8 +36,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleShortVersionString</key><string>0.1</string>
   <key>CFBundleVersion</key><string>1</string>
   <key>LSMinimumSystemVersion</key><string>26.0</string>
-  <key>NSMicrophoneUsageDescription</key><string>AutoAgent transcribes the room and your calls on this Mac to notice tasks. Audio is never stored.</string>
-  <key>NSAudioCaptureUsageDescription</key><string>AutoAgent records the other side of calls to transcribe them. Audio is never stored.</string>
+  <key>NSMicrophoneUsageDescription</key><string>AutoAgent transcribes the room and your calls on this Mac to notice tasks. Audio stays on this Mac and is deleted once voices are told apart.</string>
+  <key>NSAudioCaptureUsageDescription</key><string>AutoAgent records the other side of calls to transcribe them. Audio stays on this Mac and is deleted once voices are told apart.</string>
   <key>NSAppTransportSecurity</key><dict><key>NSAllowsLocalNetworking</key><true/></dict>
 </dict></plist>
 PLIST

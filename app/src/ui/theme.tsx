@@ -2,18 +2,10 @@ import { createContext, ReactNode, useContext, useEffect, useState } from 'react
 import { Platform, useColorScheme } from 'react-native';
 import * as SecureStore from 'expo-secure-store';
 
-const light = {
-  bg: '#fbfbfc', panel: '#ffffff', sunk: '#f3f4f6', line: '#e6e7eb', hover: '#f2f3f5',
-  text: '#1b1c1f', muted: '#565a62', faint: '#6f737b',
-  acc: '#4560e6', accBg: '#edf0fd', onAcc: '#ffffff',
-  ok: '#1d7a45', okBg: '#e7f4ec', warn: '#8f560a', warnBg: '#fcf1de', bad: '#b9332a', badBg: '#fcebea',
-};
-const dark: typeof light = {
-  bg: '#0f1012', panel: '#15161a', sunk: '#1c1d22', line: '#26282e', hover: '#1d1e23',
-  text: '#e9e9ec', muted: '#a3a6ad', faint: '#878b94',
-  acc: '#8b9dff', accBg: '#1d2242', onAcc: '#0f1012',
-  ok: '#5cc98f', okBg: '#13291d', warn: '#e3ac57', warnBg: '#2b2314', bad: '#f2837a', badBg: '#331b1a',
-};
+import palette from './palette.json';
+
+const light = palette.light;
+const dark: typeof light = palette.dark;
 
 export type Palette = typeof light;
 export type Appearance = 'system' | 'light' | 'dark';

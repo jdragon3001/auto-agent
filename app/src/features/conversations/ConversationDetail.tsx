@@ -1,35 +1,41 @@
 import { router } from 'expo-router';
-import { useState } from 'react';
-import { Platform, View } from 'react-native';
+import { ComponentRef, useRef, useState } from 'react';
+import { Platform, ScrollView, View } from 'react-native';
 
 import { useAction, useLoad } from '../../data/api';
 import { clock, kindName, minutes, stamp } from '../../data/format';
 import type { Conversation, Notes } from '../../data/types';
 import {
-  BackButton, Badge, Button, Card, Empty, Field, HStack, Markdown, Row, Screen, Tabs, Txt, VStack, space, useWide,
+  BackButton, Badge, Button, Card, DetailHeader, Empty, Field, HStack, Markdown, Row, Screen, Tabs, Txt, VStack, space, useWide,
 } from '../../ui';
 import { ErrorLine } from '../common/HubGate';
 import { SpeakersPanel } from './SpeakersPanel';
 import { isDictation, mediumOf, stateTone, statusLine, titleOf, withWhom } from './status';
 import { Transcript } from './Transcript';
+import { useLiveLines } from './useLiveLines';
 
+const NONE: never[] = [];
 type Tab = 'notes' | 'transcript' | 'speakers' | 'actions' | 'history';
 
 export function ConversationDetail({ id, onBack, onOpen }: { id: number; onBack: () => void; onOpen: (id: number) => void }) {
   const { data: c, error, reload, loading } = useLoad((api) => api.conversation(id), `conv-${id}`, 15000);
-  const [tab, setTab] = useState<Tab>('notes');
+  const [picked, setTab] = useState<Tab | null>(null);
+  const scroll = useRef<ComponentRef<typeof ScrollView>>(null);
+  const atEnd = useRef(true);
+  const { lines, live } = useLiveLines(id, c?.transcript ?? NONE, c?.state ?? 'noted', reload);
   const act = useAction();
   const wide = useWide();
 
   if (!c) return <Screen><BackButton label="Conversations" onPress={onBack} /><ErrorLine error={error} />{error ? null : <Empty text="Loading…" />}</Screen>;
 
   const [cur, ...older] = c.versions;
+  const tab: Tab = picked ?? (live && !cur ? 'transcript' : 'notes');
   const m = mediumOf(c);
   const who = withWhom(c, cur?.people);
   const canRewrite = ['noted', 'failed', 'short'].includes(c.state);
   const tabs = [
     { key: 'notes' as Tab, label: 'Notes' },
-    { key: 'transcript' as Tab, label: 'Transcript', count: c.transcript.length },
+    { key: 'transcript' as Tab, label: 'Transcript', count: lines.length },
     ...(m.spoken ? [{ key: 'speakers' as Tab, label: 'Speakers', count: c.speakers.length }] : []),
     { key: 'actions' as Tab, label: 'Actions', count: c.actions.length },
     ...(older.length ? [{ key: 'history' as Tab, label: 'Earlier notes', count: older.length }] : []),
@@ -37,26 +43,31 @@ export function ConversationDetail({ id, onBack, onOpen }: { id: number; onBack:
   const when = new Date(c.start_ts * 1000).toLocaleString([], { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
 
   return (
-    <Screen pad={false} maxWidth={4000} refreshing={loading} onRefresh={reload}>
-      <Header
+    <Screen pad={false} maxWidth={4000} refreshing={loading} onRefresh={reload} scrollRef={scroll} scrollProps={{
+      scrollEventThrottle: 100,
+      onScroll: (e) => { const n = e.nativeEvent; atEnd.current = n.layoutMeasurement.height + n.contentOffset.y >= n.contentSize.height - 80; },
+      onContentSizeChange: () => { if (live && tab === 'transcript' && atEnd.current) scroll.current?.scrollToEnd({ animated: false }); },
+    }}>
+      <DetailHeader
         back={<BackButton label="Conversations" onPress={onBack} />}
-        title={cur?.title || titleOf(c)}
+        title={cur?.title || (live && !c.title ? 'Listening…' : titleOf(c))}
         meta={`${when} – ${clock(c.end_ts)} · ${minutes(c.start_ts, c.end_ts)} min · ${c.words.toLocaleString()} words`}
         right={canRewrite ? <Button icon="refresh-cw" label={cur ? 'Rewrite notes' : 'Write notes anyway'} onPress={() => act.run((a) => a.rewrite(id), reload)} /> : null}>
         <HStack wrap gap={6} align="center">
           <Badge label={m.name} icon={m.icon} tone="acc" />
           {who ? <Txt v="small" weight="500" tone="muted">{who}</Txt> : null}
-          {c.state === 'short' && isDictation(c) ? null : <Badge label={statusLine({ ...c, hasNotes: !!cur, closes_at: null })} tone={stateTone(c)} />}
+          {live ? <Badge label={c.state === 'open' ? 'Live' : 'Ending'} tone="ok" /> : null}
+          {live || (c.state === 'short' && isDictation(c)) ? null : <Badge label={statusLine({ ...c, hasNotes: !!cur, closes_at: null })} tone={stateTone(c)} />}
           {cur && cur.kind !== 'conversation' ? <Badge label={cur.kind} /> : null}
         </HStack>
         {c.continues ? <LinkLine text={`Continues “${c.continues.title}” from ${clock(c.continues.start_ts)}`} onPress={() => onOpen(c.continues!.id)} /> : null}
         {c.continued_by.map((l) => <LinkLine key={l.id} text={`Picked back up at ${clock(l.start_ts)}: “${l.title}”`} onPress={() => onOpen(l.id)} />)}
-      </Header>
+      </DetailHeader>
       <Tabs items={tabs} value={tab} onChange={setTab} inset={wide ? 28 : 16} />
       <Body>
         <ErrorLine error={act.error || error} />
         {tab === 'notes' ? (cur ? <NotesView key={`${cur.id}-${cur.grade?.note ?? ''}`} n={cur} onChange={reload} /> : <Empty text={c.state === 'short' && isDictation(c) ? 'Dictated to an AI app, so no notes were written.' : statusLine({ ...c, hasNotes: false })} />) : null}
-        {tab === 'transcript' ? <Transcript lines={c.transcript} /> : null}
+        {tab === 'transcript' ? <Transcript lines={lines} live={live} /> : null}
         {tab === 'speakers' ? <SpeakersPanel c={c} onChange={reload} /> : null}
         {tab === 'actions' ? <ConversationActions c={c} /> : null}
         {tab === 'history' ? <VStack gap={space.xl}>{older.map((n) => <Card key={`${n.id}-${n.grade?.note ?? ''}`}><NotesView n={n} onChange={reload} compact /></Card>)}</VStack> : null}
@@ -65,26 +76,9 @@ export function ConversationDetail({ id, onBack, onOpen }: { id: number; onBack:
   );
 }
 
-export function Header({ back, title, meta, right, children }: { back?: React.ReactNode; title: string; meta: string; right?: React.ReactNode; children?: React.ReactNode }) {
-  const wide = useWide();
-  return (
-    <View style={{ paddingHorizontal: wide ? 28 : 16, paddingTop: wide ? 22 : 8, paddingBottom: 14, gap: space.m }}>
-      {back}
-      <HStack wrap align="flex-start" gap={space.l}>
-        <View style={{ flexGrow: 1, flexBasis: 280, minWidth: 0 }}>
-          <Txt v="title" accessibilityRole="header">{title}</Txt>
-          <Txt v="small" tone="muted" num style={{ marginTop: 4 }}>{meta}</Txt>
-        </View>
-        {right}
-      </HStack>
-      {children}
-    </View>
-  );
-}
-
 export function Body({ children }: { children: React.ReactNode }) {
   const wide = useWide();
-  return <View style={{ paddingHorizontal: wide ? 28 : 16, paddingTop: space.xl, maxWidth: 760, width: '100%' }}>{children}</View>;
+  return <View style={{ paddingHorizontal: wide ? 28 : 16, paddingTop: space.xl, maxWidth: 680, width: '100%' }}>{children}</View>;
 }
 
 function LinkLine({ text, onPress }: { text: string; onPress: () => void }) {

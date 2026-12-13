@@ -1,0 +1,36 @@
+{
+  "follow_ups": [
+    {"said": "2026-12-11 14:05", "speaker": "Riley", "text": "I'll start the interviews next week once the fair ends", "due_min": "2026-12-17", "due_max": "2026-12-17"},
+    {"said": "2026-12-07 18:20", "speaker": "Dana", "text": "I'll look at the lease after the holidays", "due_min": "2026-12-26", "due_max": "2027-01-10"},
+    {"said": "2026-12-08 09:10", "speaker": "Sam", "text": "gonna start the website redesign tomorrow", "due_min": "2026-12-09", "due_max": "2026-12-09"},
+    {"said": "2026-12-09 16:40", "speaker": "Nora", "text": "I'll kick off the logo work on Monday", "due_min": "2026-12-14", "due_max": "2026-12-14"},
+    {"said": "2026-12-10 11:00", "speaker": "Theo", "text": "we'll begin the pilot in a couple of days", "due_min": "2026-12-12", "due_max": "2026-12-12"},
+    {"said": "2026-12-05 13:30", "speaker": "Owen", "text": "I'll start the Etsy listings next weekend", "due_min": "2026-12-12", "due_max": "2026-12-13"},
+    {"said": "2026-12-11 10:15", "speaker": "Hugo", "text": "I'll circle back with the vendor in two weeks", "due_min": "2026-12-25", "due_max": "2026-12-25"},
+    {"said": "2026-12-07 15:00", "speaker": "Felix", "text": "I'm going to start the audit at the end of the month", "due_min": "2026-12-28", "due_max": "2026-12-31"},
+    {"said": "2026-12-08 19:45", "speaker": "Casey", "text": "I'll begin the paperwork Friday", "due_min": "2026-12-11", "due_max": "2026-12-11"},
+    {"said": "2026-12-09 17:05", "speaker": "Dad", "text": "I'll start looking at flights tonight", "due_min": "2026-12-09", "due_max": "2026-12-09"},
+    {"said": "2026-12-10 21:10", "speaker": "Ivy", "text": "I'll start on the deck first thing tomorrow morning", "due_min": "2026-12-11", "due_max": "2026-12-11"},
+    {"said": "2026-12-11 12:30", "speaker": "Luca", "text": "I'll get going on the migration the week after next", "due_min": "2026-12-21", "due_max": "2026-12-25"},
+    {"said": "2026-12-14 09:00", "speaker": "Riley", "text": "we're going to start the Harbor ads after the new year", "due_min": "2027-01-01", "due_max": "2027-01-15"},
+    {"said": "2026-12-13 20:15", "speaker": "Mom", "text": "I'll start on the taxes next month", "due_min": "2027-01-01", "due_max": "2027-01-31"},
+    {"said": "2026-12-09 08:50", "speaker": "Sam", "text": "I'll start reaching out to the pharmacies this Friday", "due_min": "2026-12-11", "due_max": "2026-12-11"},
+    {"said": "2026-12-11 16:20", "speaker": "Priya", "text": "I'll start testing the build once Apple approves it, probably early next week", "due_min": "2026-12-14", "due_max": "2026-12-16"},
+    {"said": "2026-12-08 10:05", "speaker": "Owen", "text": "I'll dig into the lab pricing tomorrow afternoon", "due_min": "2026-12-09", "due_max": "2026-12-09"},
+    {"said": "2026-12-10 14:25", "speaker": "Riley", "text": "I'm going to start cold-emailing schools in a few days", "due_min": "2026-12-12", "due_max": "2026-12-14"},
+    {"said": "2026-12-12 11:40", "speaker": "Dana", "text": "I'll begin the kitchen demo next Monday", "due_min": "2026-12-14", "due_max": "2026-12-14"},
+    {"said": "2026-12-11 17:55", "speaker": "Theo", "text": "I'll start the grant application a week from today", "due_min": "2026-12-18", "due_max": "2026-12-18"},
+    {"said": "2026-12-16 13:10", "speaker": "Hugo", "text": "I'll start on the curriculum Thursday", "due_min": "2026-12-17", "due_max": "2026-12-17"},
+    {"said": "2026-12-07 12:00", "speaker": "me", "text": "I'll start the outreach to the clinics next week", "due_min": "2026-12-14", "due_max": "2026-12-18"},
+    {"said": "2026-12-08 18:30", "speaker": "Felix", "text": "I'll start the invoice cleanup next Tuesday", "due_min": "2026-12-15", "due_max": "2026-12-15"},
+    {"said": "2026-12-11 19:00", "speaker": "Nora", "text": "once the fair is over I'll start on the clinic site", "due_min": "2026-12-14", "due_max": "2027-01-15"}
+  ],
+  "controls": [
+    {"said": "2026-12-10 18:00", "speaker": "Riley", "text": "I'll send you the invoice tonight", "kinds": ["waiting_on"]},
+    {"said": "2026-12-10 18:05", "speaker": "Dana", "text": "can you pick up milk on the way home", "kinds": ["todo", "shopping_list", "reminder"]},
+    {"said": "2026-12-10 18:10", "speaker": "Sam", "text": "we're totally out of paper towels", "kinds": ["shopping_list"]},
+    {"said": "2026-12-10 18:15", "speaker": "me", "text": "I'll send Sam the deck tonight", "kinds": ["todo", "draft_message"]},
+    {"said": "2026-12-10 18:20", "speaker": "Mom", "text": "they don't make those spices anymore, my sister loved them so much", "kinds": ["gift_idea"]},
+    {"said": "2026-12-10 18:25", "speaker": "me", "text": "remind me to call the dentist at 3 tomorrow", "kinds": ["reminder"]}
+  ]
+}

@@ -124,3 +124,25 @@ def test_a_failed_check_waits_for_more_talk_instead_of_retrying(tmp_path):
     for k in range(5):
         c.tick(now=t + k)
     assert len(r.prompts) == 1 and len(convs(s)) == 1
+
+
+def test_a_run_of_quick_changes_still_splits_into_parts(tmp_path):
+    """A busy room hops subject every couple of minutes; that must not erase every cut."""
+    s, c, w, r = setup(tmp_path)
+    t = talk(s, "gifts", T0, 6)
+    for subject in ["hulu", "work", "gifts", "hulu", "work"]:
+        t = talk(s, subject, t, 2)
+    t = talk(s, "gifts", t, 4)
+    c.tick(now=t)
+    assert len(convs(s)) >= 3
+
+
+def test_a_change_near_the_end_is_looked_at_again_later(tmp_path):
+    s, c, w, r = setup(tmp_path)
+    t = talk(s, "gifts", T0, 9)
+    t = talk(s, "hulu", t, 1.5)                              # too little hulu yet to call it a new conversation
+    c.tick(now=t)
+    assert len(convs(s)) == 1
+    t = talk(s, "hulu", t, 9)
+    c.tick(now=t)
+    assert [x["title"] for x in convs(s)] == ["gifts", "hulu"]

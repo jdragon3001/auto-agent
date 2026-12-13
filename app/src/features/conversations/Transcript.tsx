@@ -8,8 +8,8 @@ const TONES = ['acc', 'warn', 'ok', 'bad', 'muted'] as const;
 const who = (s: string) => (s === 'me' ? 'You' : s === 'mic' ? 'Microphone' : s);
 
 /** The transcript as a conversation: consecutive lines from one voice sit together under its name. */
-export function Transcript({ lines }: { lines: Line[] }) {
-  if (!lines.length) return <Empty text="No transcript." />;
+export function Transcript({ lines, live }: { lines: Line[]; live?: boolean }) {
+  if (!lines.length) return <Empty text={live ? 'Listening… words appear here as they are spoken.' : 'No transcript.'} />;
   const order: string[] = [];
   const groups: { speaker: string; agent: string | null; ts: number; lines: string[] }[] = [];
   for (const l of lines) {

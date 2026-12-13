@@ -86,24 +86,29 @@ def build_input(earlier: list[dict], context: list, new: list) -> str:
 
 
 def keep_long_parts(cuts: list[tuple[float, Boundary]], start: float, end: float, minimum: float,
-                    final: bool) -> list[tuple[float, Boundary]]:
-    """Drop cuts that would leave a part shorter than `minimum`. A short part in the middle is an
-    aside: both of its cuts go, so the talk around it stays one conversation. The last part may be
-    short only once the room has gone quiet (it is complete then)."""
+                    final: bool) -> tuple[list[tuple[float, Boundary]], float | None]:
+    """Drop cuts that would leave a part shorter than `minimum`. A short part between two long ones
+    is an aside: both of its cuts go, so the talk around it stays one conversation. A short part
+    next to another short one is a run of quick changes: it joins the part after it, so the run
+    still ends up as parts of at least `minimum`. The last part may be short only once the room has
+    gone quiet; until then its cut is held back (returned) to be looked at again with more talk."""
     cuts = sorted(cuts, key=lambda x: x[0])
+    held = None
     while cuts:
         edges = [start] + [t for t, _ in cuts] + [end]
-        short = next((i for i in range(len(edges) - 1) if edges[i + 1] - edges[i] < minimum
-                      and not (final and i == len(edges) - 2)), None)
+        long = lambda i: edges[i + 1] - edges[i] >= minimum or (final and i == len(edges) - 2)
+        short = next((i for i in range(len(edges) - 1) if not long(i)), None)
         if short is None:
             break
         if short == 0:
             cuts.pop(0)
         elif short == len(edges) - 2:
-            cuts.pop()
-        else:
+            held = cuts.pop()[0]
+        elif long(short - 1) and long(short + 1):
             del cuts[short - 1:short + 1]
-    return cuts
+        else:
+            del cuts[short]
+    return cuts, held
 
 
 def _backend():
@@ -153,7 +158,7 @@ class Segmenter:
         if not c["title"]:
             s.execute("update conversations set title=? where id=?", (out.title[:200], cid))
         valid_ids = {e["id"] for e in earlier}
-        cuts = keep_long_parts([(new[b.line - 1]["ts"], b) for b in out.boundaries if 1 <= b.line <= len(new)],
+        cuts, held = keep_long_parts([(new[b.line - 1]["ts"], b) for b in out.boundaries if 1 <= b.line <= len(new)],
                                c["start_ts"], c["end_ts"], int(settings.get(s, "split_min_minutes")) * 60, final)
         made = []
         current = cid
@@ -173,5 +178,7 @@ class Segmenter:
                          datetime.fromtimestamp(at).strftime("%H:%M"), b.why, n)
                 made.append(n)
                 current = n
-            s.conn.execute("update conversations set checked_upto=? where id=?", (new[-1]["ts"], current))
+            # a change of subject too close to the end to judge yet is read again with the next stretch of talk
+            checked = new[-1]["ts"] if held is None else max(upto, held - 60)
+            s.conn.execute("update conversations set checked_upto=? where id=?", (checked, current))
         return made

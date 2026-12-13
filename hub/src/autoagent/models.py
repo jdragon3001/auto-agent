@@ -33,6 +33,7 @@ IntentType = Literal[
     "curiosity",
     "decision",
     "scheduling",
+    "idea",
 ]
 
 
@@ -59,6 +60,17 @@ class ActionFields(BaseModel):
     watch_keywords: list[str] = Field(
         default_factory=list,
         description="2-5 distinctive words or names likely to appear when this gets done or comes up again (e.g. ['PS5', 'Xbox'])")
+    due: str = Field(default="", description="YYYY-MM-DD: the day to check back or deliver, for follow_up (and any action with a "
+                                             "stated or clear deadline), resolved from the words relative to the day they were said; "
+                                             "empty when no time was given")
+    same_as: int | None = Field(default=None, description="The T-number of an item in ALREADY ON HIS LIST that this is the same "
+                                                          "commitment as (same person and thing); null for a new one")
+    horizon: Literal["short_term", "mid_term", "long_term"] | None = Field(
+        default=None, description="Only when action is 'idea', else null. When acting on it makes sense: short_term = the next "
+                                  "few weeks, mid_term = the next few months, long_term = a year or more out")
+    effort: Literal["low", "medium", "high"] | None = Field(
+        default=None, description="Only when action is 'idea', else null. Rough work to build or try it: low = hours to a "
+                                  "couple of days, medium = a week or a few, high = months")
 
 
 class Detection(ActionFields):
